@@ -1,0 +1,62 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/shared/*",
+    "crates/word/*",
+    "app/ox-shell",
+    "app/ox-native",
+    "tools/xtask",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+# Licence is undecided — see docs/adr/001-licence.md.
+
+[workspace.dependencies]
+# shared crates
+ox-units = { path = "crates/shared/ox-units" }
+ox-xml = { path = "crates/shared/ox-xml" }
+ox-props = { path = "crates/shared/ox-props" }
+ox-opc = { path = "crates/shared/ox-opc" }
+ox-tree = { path = "crates/shared/ox-tree" }
+ox-theme = { path = "crates/shared/ox-theme" }
+ox-drawingml = { path = "crates/shared/ox-drawingml" }
+ox-fonts = { path = "crates/shared/ox-fonts" }
+ox-text = { path = "crates/shared/ox-text" }
+ox-display = { path = "crates/shared/ox-display" }
+ox-cmd = { path = "crates/shared/ox-cmd" }
+ox-app = { path = "crates/shared/ox-app" }
+# word crates
+wp-model = { path = "crates/word/wp-model" }
+wp-docx = { path = "crates/word/wp-docx" }
+wp-layout = { path = "crates/word/wp-layout" }
+wp-edit = { path = "crates/word/wp-edit" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.dev]
+debug = "line-tables-only"
+
+# Shaping/rasterising is unusably slow at opt-level 0; optimise deps even in dev.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+# Keep unwinding so a panicking command can be caught and the edit journal flushed.
+panic = "unwind"
+strip = "debuginfo"
+
+# Release build with symbols, for profiling.
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = "none"

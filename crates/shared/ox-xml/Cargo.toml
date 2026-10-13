@@ -1,0 +1,12 @@
+[package]
+name = "ox-xml"
+description = "quick-xml helpers: namespace-aware reading, unknown-XML capture (Extras), mc:AlternateContent handling, deterministic writing."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

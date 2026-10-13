@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "deny": [
+      "mcp__rea__*",
+      "Read(../re-lab/**)"
+    ]
+  }
+}

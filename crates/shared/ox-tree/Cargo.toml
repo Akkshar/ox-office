@@ -1,0 +1,12 @@
+[package]
+name = "ox-tree"
+description = "Persistent B-tree with monoid summaries (SumTree) used for document stories, table rows and sheets."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

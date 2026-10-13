@@ -1,0 +1,15 @@
+[package]
+name = "ox-display"
+description = "Display lists, glyph rasterisation and atlas packing, plus CPU and PDF backends."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ox-fonts.workspace = true
+skrifa = "0.48"
+tiny-skia = "0.12"
+
+[lints]
+workspace = true

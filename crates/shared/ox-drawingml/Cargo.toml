@@ -1,0 +1,12 @@
+[package]
+name = "ox-drawingml"
+description = "DrawingML shapes, preset geometries, fills, lines, effects and pictures."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

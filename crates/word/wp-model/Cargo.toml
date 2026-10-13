@@ -1,0 +1,12 @@
+[package]
+name = "wp-model"
+description = "WordprocessingML document model: stories of blocks, paragraphs with interned run properties, anchors, ranges."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
