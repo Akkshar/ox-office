@@ -1,12 +1,12 @@
 //! OPC packaging (ECMA-376 Part 2): zip, `[Content_Types].xml`, relationships, lazy part reads.
 //!
 //! Part names are absolute (`/word/document.xml`) and compared ASCII-case-insensitively, as OPC
-//! requires. Parts are read only when asked for. Later: raw passthrough of untouched parts and
-//! atomic save.
+//! requires. The package is held in memory (the source file is not kept open, so it can be
+//! overwritten on save). Parts are inflated only when asked for. Saving copies every untouched
+//! part's compressed bytes verbatim and writes atomically (temp file + rename).
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{Cursor, Read, Write};
 use std::path::Path;
 
 use quick_xml::XmlVersion;
@@ -67,7 +67,7 @@ impl ContentTypes {
 }
 
 pub struct Package {
-    archive: zip::ZipArchive<BufReader<File>>,
+    archive: zip::ZipArchive<Cursor<Vec<u8>>>,
     /// lowercase part name -> zip entry index
     entries: HashMap<String, usize>,
     content_types: ContentTypes,
@@ -75,7 +75,11 @@ pub struct Package {
 
 impl Package {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let archive = zip::ZipArchive::new(BufReader::new(File::open(path)?))?;
+        Self::from_bytes(std::fs::read(path)?)
+    }
+
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        let archive = zip::ZipArchive::new(Cursor::new(bytes))?;
         let entries = (0..archive.len())
             .filter_map(|i| {
                 let name = archive.name_for_index(i)?.ok()?;
@@ -112,6 +116,83 @@ impl Package {
         let mut buf = Vec::with_capacity(file.size() as usize);
         file.read_to_end(&mut buf)?;
         Ok(buf)
+    }
+
+    /// Writes the package to `path`, replacing the given parts (absolute part names) and copying
+    /// every other part's compressed bytes unchanged. Replacements for parts that don't exist
+    /// are added. The write is atomic: a temp file in the same directory, then a rename.
+    pub fn save_as(
+        &mut self,
+        path: impl AsRef<Path>,
+        replacements: &[(&str, &[u8])],
+    ) -> Result<()> {
+        let path = path.as_ref();
+        let bytes = self.to_bytes(replacements)?;
+        let tmp = path.with_file_name(format!(
+            ".{}.ox-tmp",
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        ));
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// Serialises the package with `replacements` applied (see [`Package::save_as`]).
+    pub fn to_bytes(&mut self, replacements: &[(&str, &[u8])]) -> Result<Vec<u8>> {
+        let deflated = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let replaced = |name: &str| {
+            replacements
+                .iter()
+                .find(|(p, _)| {
+                    p.trim_start_matches('/')
+                        .eq_ignore_ascii_case(name.trim_start_matches('/'))
+                })
+                .map(|(_, b)| *b)
+        };
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let mut written = Vec::new();
+        for i in 0..self.archive.len() {
+            let file = self.archive.by_index_raw(i)?;
+            let name = file.name()?.into_owned();
+            if let Some(data) = replaced(&name) {
+                drop(file);
+                w.start_file(name.clone(), deflated)?;
+                w.write_all(data)?;
+            } else {
+                w.raw_copy_file(file)?;
+            }
+            written.push(name);
+        }
+        for (part, data) in replacements {
+            let name = part.trim_start_matches('/');
+            if !written.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                w.start_file(name, deflated)?;
+                w.write_all(data)?;
+            }
+        }
+        Ok(w.finish()?.into_inner())
+    }
+
+    /// Builds a new package from `(part name, bytes)` pairs, e.g. a blank document template.
+    pub fn build(parts: &[(&str, &[u8])]) -> Result<Self> {
+        let deflated = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in parts {
+            w.start_file(name.trim_start_matches('/'), deflated)?;
+            w.write_all(data)?;
+        }
+        Self::from_bytes(w.finish()?.into_inner())
     }
 
     /// Relationships whose source is `source` (`"/"` for the package itself).
@@ -275,6 +356,25 @@ mod tests {
             resolve("/word/", "./theme/theme1.xml"),
             "/word/theme/theme1.xml"
         );
+    }
+
+    #[test]
+    fn save_replaces_one_part_and_copies_the_rest() {
+        let ct = br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>"#;
+        let mut pkg = Package::build(&[
+            ("[Content_Types].xml", ct),
+            ("/a.xml", b"<a/>"),
+            ("/b.xml", b"<b/>"),
+        ])
+        .unwrap();
+        let bytes = pkg
+            .to_bytes(&[("/B.xml", b"<b2/>"), ("/c.xml", b"<c/>")])
+            .unwrap();
+        let mut again = Package::from_bytes(bytes).unwrap();
+        assert_eq!(again.read_part("/a.xml").unwrap(), b"<a/>");
+        assert_eq!(again.read_part("/b.xml").unwrap(), b"<b2/>");
+        assert_eq!(again.read_part("/c.xml").unwrap(), b"<c/>");
+        assert_eq!(again.content_types().of("/a.xml"), Some("application/xml"));
     }
 
     #[test]

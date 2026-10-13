@@ -1,5 +1,5 @@
-//! Startup marks, written as the same JSON shape `ox-shell` produces so `tools/bench/startup.ps1`
-//! can measure both shells.
+//! Startup marks for `tools/bench/startup.ps1` (enabled by `OX_BENCH_OUT`). Keys match the
+//! earlier shells: `setup` = window created, `js_start` = document laid out, `first_frame`.
 
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -21,23 +21,6 @@ pub fn record(name: &'static str) {
     MARKS.lock().unwrap().push((name, since_main_ms()));
 }
 
-pub fn enabled() -> bool {
-    std::env::var_os("OX_BENCH_OUT").is_some()
-}
-
-/// p50/p99/max of a list of millisecond timings.
-pub fn stats(xs: &[f64]) -> serde_json::Value {
-    let mut s = xs.to_vec();
-    s.sort_by(f64::total_cmp);
-    let q = |p: f64| {
-        s.get(((p * s.len() as f64) as usize).min(s.len().saturating_sub(1)))
-            .copied()
-            .unwrap_or(f64::NAN)
-    };
-    let r = |x: f64| (x * 1000.0).round() / 1000.0;
-    serde_json::json!({ "n": s.len(), "p50": r(q(0.5)), "p99": r(q(0.99)), "max": r(s.last().copied().unwrap_or(f64::NAN)) })
-}
-
 pub fn write_report(ui: serde_json::Value) {
     let Some(path) = std::env::var_os("OX_BENCH_OUT") else {
         return;
@@ -48,11 +31,8 @@ pub fn write_report(ui: serde_json::Value) {
         .iter()
         .map(|(k, v)| ((*k).to_owned(), (*v).into()))
         .collect();
-    let out = serde_json::json!({
-        "pre_main_ms": pre_main_ms(),
-        "marks_ms_since_main": marks,
-        "ui": ui,
-    });
+    let out =
+        serde_json::json!({ "pre_main_ms": pre_main_ms(), "marks_ms_since_main": marks, "ui": ui });
     let _ = std::fs::write(path, serde_json::to_vec_pretty(&out).unwrap());
 }
 

@@ -3,44 +3,87 @@
 A fast, low-memory office suite, built clean-room. Word comes first, aiming at full `.docx` compatibility; Excel and PowerPoint follow on the same shared core. Everything is Rust, with a native CPU-rendered shell (ADR-004).
 
 - Plan and milestones: `docs/adr/`. Approved plan: `~/.claude/plans/create-a-comprehensive-plan-pure-shannon.md`.
-- Clean-room rules: `docs/clean-room.md`. Behaviour specs: `docs/behaviour/`.
+- Clean-room rules: `docs/clean-room.md`. Behaviour specs: `docs/behaviour/`. RE investigator workspace: `../re-lab` (separate repo).
+
+## The app (v0.1)
+Install it (builds a release, copies it to `%LOCALAPPDATA%\Programs\ox-office`, adds a desktop shortcut):
+```powershell
+pwsh tools/install.ps1
+```
+
+What it does:
+- **Opens any .docx**, including documents that use features it can't render yet: they're kept and saved back untouched.
+- **Renders:**
+  - styles and character formatting: fonts, bold/italic, underline, strike, colour, highlight, superscript/subscript;
+  - paragraph spacing, indents, alignment and justification;
+  - tab stops, including right-aligned tabs in tables of contents;
+  - bullets and numbering, including multi-level lists;
+  - tables, with merged cells, borders and shading;
+  - inline pictures;
+  - sections and page sizes, page breaks, widow/orphan control and keep-with-next;
+  - fallback fonts for Chinese/Japanese/Korean, emoji and symbols.
+- **Edits text:**
+  - typing, Enter / Shift+Enter, Backspace/Delete (with Ctrl for whole words);
+  - selection by mouse (click, drag, double/triple click) and keyboard;
+  - undo/redo;
+  - cut, copy, paste and IME input.
+- **Saves losslessly:** unchanged paragraphs, tables and every other part of the file are written back byte-for-byte. Edited paragraphs keep their paragraph and run formatting.
+- **Exports PDF**, with embedded fonts and selectable text.
+- **Shortcuts:** Ctrl+N/O/S, Ctrl+Shift+S, Ctrl+E (export PDF), Ctrl+Z/Y, Ctrl+A/X/C/V, Ctrl+=/−/0 or Ctrl+wheel (zoom). You can also drag a .docx onto the window.
+
+Not rendered yet (all preserved on save):
+- headers and footers;
+- footnotes and endnotes;
+- comments;
+- multi-column layout;
+- floating shapes, text boxes and anchored pictures;
+- equations (shown as a placeholder);
+- charts and SmartArt;
+- right-to-left paragraph layout.
+
+The ribbon and formatting commands come with M3 in the plan.
+
+Measured on this laptop:
+- normal documents: about 85 ms to the first frame, using 17 MB RAM;
+- a 1007-page document: opens in under 0.5 s and lays out in 45 ms.
 
 ## Layout
 | Path | What |
 |---|---|
-| `crates/shared/ox-*` | Shared by Word, Excel and PowerPoint: OPC/zip, XML, units, fonts, text, display lists, undo, app plumbing |
-| `crates/word/wp-*` | Word-specific: model, docx reader/writer, layout, editing |
-| `app/ox-native` | **The app**: native winit shell with CPU rendering (ADR-004) |
+| `crates/shared/ox-*` | Shared by Word, Excel and PowerPoint: OPC/zip, XML, fonts, text shaping, display lists and the CPU/PDF backends |
+| `crates/word/wp-*` | Word-specific: model, docx reader/writer, layout engine, editing |
+| `app/ox-native` | **The app** (`ox-office.exe`): native winit shell with CPU rendering |
 | `app/ox-shell`, `ui/` | Superseded Tauri/WebView2 shell and SolidJS UI, kept only as a benchmark baseline |
-| `tools/oracle` | Word COM oracle (Python, uv) and a sample-document generator |
+| `tools/oracle` | Word COM oracle (Python, uv), sample and torture-document generators, and `word_check.py` |
 | `tools/bench` | Startup, RAM and IPC benchmark; results go to `bench/history.json` |
 | `corpus/` | Test documents. Git-ignored and never shipped |
 
-## Setup (Windows)
+## Development (Windows)
 Prerequisites:
 - the MSVC Rust toolchain (this directory has a `rustup override`);
 - VS 2022 Build Tools with the C++ workload;
-- Node 24 and pnpm 10;
 - uv (Python 3.12).
 
 Always run cargo from PowerShell, not Git Bash, because Git's `link` shadows MSVC's linker.
 
 ```powershell
-cargo xtask check                                     # fmt, clippy, tests (nextest), cargo-deny
-cargo run --release -p ox-native -- corpus/self/long-1000p.docx
-$env:OX_DOC = "corpus/self/long-1000p.docx"
-pwsh tools/bench/startup.ps1 -Exe target/release/ox-native.exe -Runs 5   # startup, RAM, scroll frame times
+cargo xtask check                                          # fmt, clippy, tests (nextest), cargo-deny
+cargo run --release -p ox-native -- corpus/self/lists.docx # run the app on a file
 
-# Superseded Tauri baseline (needs pnpm + tauri-cli)
-pnpm -C ui install
-cd app/ox-shell; cargo tauri build --no-bundle        # -> target/release/ox-shell.exe
-pwsh tools/bench/startup.ps1 -Runs 10
+# Fidelity and round-trip checks
+cargo run --release -p wp-layout --example check -- --pdf target/check-pdf (ls corpus/self/*.docx)
+cargo run --release -p wp-docx --example edit_save -- target/edit-out (ls corpus/self/*.docx)
+uv run --project tools/oracle tools/oracle/word_check.py (ls target/edit-out/*.docx)
+
+# Startup / RAM benchmark
+$env:OX_DOC = "corpus/self/long-1000p.docx"
+pwsh tools/bench/startup.ps1 -Exe target/release/ox-office.exe -Runs 5
 ```
 
-Oracle (needs Word installed):
+Oracle and corpus (needs Word installed):
 ```powershell
 cd tools/oracle
 uv run make_samples.py --long-pages 1000              # writes corpus/self/*.docx
+uv run make_torture.py                                # feature-heavy corpus/self/torture.docx
 uv run word_oracle.py ../../corpus/self/*.docx --pdf  # writes tools/oracle/out/*.json + PDFs
-cargo run --release -p wp-docx --example parse_bench -- corpus/self/long-1000p.docx
 ```

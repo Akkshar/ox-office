@@ -1,14 +1,17 @@
 [package]
 name = "wp-layout"
-description = "Word layout: style resolution, numbering, paragraph line layout, pagination, tables, floats, notes, fields."
+description = "Word layout: styles, numbering, line breaking, tables, pagination, display lists, caret and hit testing."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+ox-display.workspace = true
 ox-fonts.workspace = true
 ox-text.workspace = true
+wp-model.workspace = true
+rayon = "1"
 
 [dev-dependencies]
 wp-docx.workspace = true

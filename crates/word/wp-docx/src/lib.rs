@@ -1,126 +1,130 @@
-//! Reads and writes .docx into wp-model losslessly.
+//! Reads and writes .docx into wp-model.
 //!
-//! M0 spike: streams the main document part and extracts paragraphs, runs and text, which is
-//! enough to time parsing on huge files. Properties, tables, fields and round-trip `Extras` come
-//! in M1/M2.
+//! Saving is lossless for everything we don't edit: untouched paragraphs, tables and every other
+//! package part are written back byte-for-byte; edited paragraphs regenerate only their runs.
 
 use std::path::Path;
 
-use quick_xml::NsReader;
-use quick_xml::events::Event;
-use quick_xml::name::{Namespace, ResolveResult};
-use wp_model::{Document, Paragraph, Run};
+use ox_opc::Package;
+use wp_model::Document;
 
-/// WordprocessingML main namespace (Transitional).
-pub const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
-/// WordprocessingML main namespace (ISO 29500 Strict).
-pub const W_NS_STRICT: &str = "http://purl.oclc.org/ooxml/wordprocessingml/main";
+mod body;
+mod parts;
+mod props;
+mod template;
+mod tree;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
     Package(#[from] ox_opc::Error),
     #[error("xml: {0}")]
-    Xml(#[from] quick_xml::Error),
+    Xml(quick_xml::Error),
+    #[error("malformed document: {0}")]
+    Malformed(&'static str),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-pub fn open(path: impl AsRef<Path>) -> Result<Document> {
-    let mut pkg = ox_opc::Package::open(path)?;
-    let main = pkg.main_document()?;
-    let xml = pkg.read_part(&main)?;
-    parse_document_xml(&xml)
+const REL_STYLES: &str = "/styles";
+const REL_NUMBERING: &str = "/numbering";
+const REL_THEME: &str = "/theme";
+const REL_SETTINGS: &str = "/settings";
+const REL_IMAGE: &str = "/image";
+
+/// An open .docx: the package (for saving and images) plus the parsed document.
+pub struct DocxFile {
+    pub package: Package,
+    /// Part name of the main document, e.g. `/word/document.xml`.
+    pub main_part: String,
+    pub doc: Document,
 }
 
-fn is_w(ns: &ResolveResult<'_>) -> bool {
-    matches!(ns, ResolveResult::Bound(Namespace(n)) if *n == W_NS || *n == W_NS_STRICT)
+pub fn open(path: impl AsRef<Path>) -> Result<DocxFile> {
+    from_package(Package::open(path)?)
 }
 
-/// Parses `word/document.xml` into paragraphs. Text inside `w:t` (and `w:delText`) counts;
-/// `w:tab`/`w:br`/`w:cr` inside a run map to Word's control characters.
-///
-/// Spike limitation: text-box content (`w:txbxContent`) is skipped. It is a separate story in
-/// the real model.
-pub fn parse_document_xml(xml: &[u8]) -> Result<Document> {
-    let mut reader = NsReader::from_reader(xml);
-    let mut doc = Document::default();
-    let mut para: Option<Paragraph> = None;
-    let mut in_run = false;
-    let mut in_text = false;
-    let mut run_start = 0usize;
-    let mut skip_depth = 0u32;
+/// A new, empty document (Calibri 11, A4).
+pub fn blank() -> Result<DocxFile> {
+    from_package(template::blank_package()?)
+}
 
-    loop {
-        let (ns, event) = reader.read_resolved_event()?;
-        match event {
-            Event::Start(e) if is_w(&ns) && e.local_name().into_inner() == "txbxContent" => {
-                skip_depth += 1
+pub fn from_package(mut package: Package) -> Result<DocxFile> {
+    let main_part = package.main_document()?;
+    let xml = package.read_part(&main_part)?;
+    let body = body::parse_document(strip_bom(&xml))?;
+    let mut doc = Document {
+        body: body.blocks,
+        final_section: body.final_section,
+        xml_prefix: body.prefix,
+        xml_suffix: body.suffix,
+        w_prefix: body.w_prefix,
+        ..Default::default()
+    };
+    // If the part started with a BOM, keep it in the prefix so the bytes round-trip.
+    if xml.len() != strip_bom(&xml).len() {
+        let mut prefix = xml[..3].to_vec();
+        prefix.extend_from_slice(&doc.xml_prefix);
+        doc.xml_prefix = prefix;
+    }
+
+    for rel in package.relationships(&main_part)? {
+        if rel.external {
+            continue;
+        }
+        let ty = rel.rel_type.clone();
+        // Supporting parts are optional; a broken one shouldn't stop the document opening.
+        let Ok(bytes) = (if ty.ends_with(REL_IMAGE) {
+            Ok(Vec::new())
+        } else {
+            package.read_part(&rel.target)
+        }) else {
+            continue;
+        };
+        if ty.ends_with(REL_STYLES) {
+            if let Ok(s) = parts::parse_styles(&bytes) {
+                doc.styles = s;
             }
-            Event::End(e) if is_w(&ns) && e.local_name().into_inner() == "txbxContent" => {
-                skip_depth -= 1
+        } else if ty.ends_with(REL_NUMBERING) {
+            if let Ok(n) = parts::parse_numbering(&bytes) {
+                doc.numbering = n;
             }
-            _ if skip_depth > 0 => {}
-            Event::Start(e) if is_w(&ns) => match e.local_name().into_inner() {
-                "p" => para = Some(Paragraph::default()),
-                "r" => {
-                    in_run = true;
-                    run_start = para.as_ref().map_or(0, |p| p.text.len());
-                }
-                "t" | "delText" => in_text = true,
-                _ => {}
-            },
-            Event::Empty(e) if is_w(&ns) => match e.local_name().into_inner() {
-                "p" => doc.body.push(Paragraph::default()),
-                // `w:tab` also appears in `w:pPr/w:tabs` as a tab-stop definition.
-                "tab" if in_run => push(&mut para, "\t"),
-                "br" | "cr" if in_run => push(&mut para, "\u{b}"),
-                _ => {}
-            },
-            Event::End(e) if is_w(&ns) => match e.local_name().into_inner() {
-                "p" => doc.body.extend(para.take()),
-                "r" => {
-                    in_run = false;
-                    if let Some(p) = para.as_mut() {
-                        let len = (p.text.len() - run_start) as u32;
-                        if len > 0 {
-                            p.runs.push(Run { len });
-                        }
-                    }
-                }
-                "t" | "delText" => in_text = false,
-                _ => {}
-            },
-            Event::Text(t) if in_text => push(&mut para, &t.xml10_content()),
-            Event::GeneralRef(r) if in_text => {
-                if let Some(c) = r.resolve_char_ref()? {
-                    push(&mut para, c.encode_utf8(&mut [0; 4]));
-                } else if let Some(s) = predefined_entity(&r) {
-                    push(&mut para, s);
-                }
+        } else if ty.ends_with(REL_THEME) {
+            if let Ok(t) = parts::parse_theme(&bytes) {
+                doc.theme = t;
             }
-            Event::Eof => break,
-            _ => {}
+        } else if ty.ends_with(REL_SETTINGS) {
+            if let Ok(s) = parts::parse_settings(&bytes) {
+                doc.settings = s;
+            }
+        } else if ty.ends_with(REL_IMAGE) {
+            doc.image_parts.insert(rel.id.clone(), rel.target.clone());
         }
     }
-    Ok(doc)
-}
-
-fn push(para: &mut Option<Paragraph>, s: &str) {
-    if let Some(p) = para.as_mut() {
-        p.text.push_str(s);
-    }
-}
-
-fn predefined_entity(r: &str) -> Option<&'static str> {
-    Some(match r {
-        "amp" => "&",
-        "lt" => "<",
-        "gt" => ">",
-        "quot" => "\"",
-        "apos" => "'",
-        _ => return None,
+    Ok(DocxFile {
+        package,
+        main_part,
+        doc,
     })
+}
+
+fn strip_bom(xml: &[u8]) -> &[u8] {
+    xml.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(xml)
+}
+
+impl DocxFile {
+    /// Writes the document to `path` (atomically). Unedited content is copied verbatim.
+    pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<()> {
+        let xml = self.doc.to_document_xml();
+        self.package.save_as(path, &[(&self.main_part, &xml)])?;
+        Ok(())
+    }
+
+    /// The bytes of an image referenced by relationship id.
+    pub fn image_bytes(&mut self, rel_id: &str) -> Option<Vec<u8>> {
+        let part = self.doc.image_parts.get(rel_id)?.clone();
+        self.package.read_part(&part).ok()
+    }
 }
 
 #[cfg(test)]
@@ -128,38 +132,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_paragraphs_runs_and_entities() {
-        let xml = br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-            <w:body>
-              <w:p><w:r><w:t>Fish &amp; chips</w:t></w:r><w:r><w:tab/><w:t xml:space="preserve"> &#x263A;</w:t></w:r></w:p>
-              <w:p/>
-              <w:p><w:r><w:t>a</w:t><w:br/><w:t>b</w:t></w:r></w:p>
-            </w:body></w:document>"#;
-        let doc = parse_document_xml(xml).unwrap();
-        assert_eq!(doc.body.len(), 3);
-        assert_eq!(doc.body[0].text, "Fish & chips\t \u{263A}");
-        assert_eq!(doc.body[0].runs, vec![Run { len: 12 }, Run { len: 5 }]);
-        assert_eq!(doc.body[1].text, "");
-        assert_eq!(doc.body[2].text, "a\u{b}b");
-    }
-
-    #[test]
-    fn tab_stops_and_text_boxes_add_no_text() {
-        let xml = br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-            <w:body><w:p>
-              <w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr>
-              <w:r><w:t>host</w:t><w:drawing><w:txbxContent><w:p><w:r><w:t>boxed</w:t></w:r></w:p></w:txbxContent></w:drawing></w:r>
-            </w:p></w:body></w:document>"#;
-        let doc = parse_document_xml(xml).unwrap();
-        assert_eq!(doc.body.len(), 1);
-        assert_eq!(doc.body[0].text, "host");
-    }
-
-    #[test]
-    fn ignores_foreign_namespaces() {
-        let xml = br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:x="urn:x">
-            <w:body><w:p><x:t>hidden</x:t><w:r><w:t>shown</w:t></w:r></w:p></w:body></w:document>"#;
-        let doc = parse_document_xml(xml).unwrap();
-        assert_eq!(doc.body[0].text, "shown");
+    fn blank_document_opens_and_saves() {
+        let mut f = blank().unwrap();
+        assert_eq!(f.doc.body.len(), 1);
+        assert_eq!(f.doc.styles.default_paragraph.as_deref(), Some("Normal"));
+        let dir = std::env::temp_dir().join(format!("ox-blank-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("blank.docx");
+        if let wp_model::Block::Para(p) = &mut f.doc.body[0] {
+            p.insert_text(0, "Hello");
+        }
+        f.save_as(&path).unwrap();
+        let again = open(&path).unwrap();
+        let wp_model::Block::Para(p) = &again.doc.body[0] else {
+            panic!()
+        };
+        assert_eq!(p.text, "Hello");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

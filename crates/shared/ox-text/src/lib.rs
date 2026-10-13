@@ -47,6 +47,33 @@ impl Shaper {
     }
 }
 
+/// One [`Shaper`] per loaded face, indexed by [`ox_fonts::FaceId`]. Create shapers on the main
+/// thread with [`ShaperCache::ensure`]; shaping afterwards only needs `&ShaperCache`, so it can
+/// run in parallel.
+#[derive(Default)]
+pub struct ShaperCache {
+    shapers: Vec<Option<Shaper>>,
+}
+
+impl ShaperCache {
+    pub fn ensure(&mut self, db: &ox_fonts::FontDb, id: ox_fonts::FaceId) {
+        let i = id.0 as usize;
+        if self.shapers.len() <= i {
+            self.shapers.resize_with(i + 1, || None);
+        }
+        if self.shapers[i].is_none() {
+            self.shapers[i] = Some(Shaper::word_defaults(db.face(id)));
+        }
+    }
+
+    /// Panics if [`ShaperCache::ensure`] wasn't called for `id`.
+    pub fn get(&self, id: ox_fonts::FaceId) -> &Shaper {
+        self.shapers[id.0 as usize]
+            .as_ref()
+            .expect("shaper not prepared for face")
+    }
+}
+
 /// Per-thread shaping state that reuses its buffer between calls.
 pub struct ShapeSession<'a> {
     shaper: ShaperFont<'a, 'a>,

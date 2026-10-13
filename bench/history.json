@@ -1195,5 +1195,157 @@
         }
       }
     ]
+  },
+  {
+    "date": "2026-10-13T23:15:16",
+    "rev": "e8d85b2",
+    "exe": "release",
+    "label": "app-v0.1-1007p",
+    "browser_args": "",
+    "summary": {
+      "first_process_to_frame_ms": 457.1,
+      "warm_median_process_to_frame_ms": 441.3,
+      "warm_median_private_ws_mb": 49.0,
+      "ping_p50_ms": null,
+      "ping_p99_ms": null,
+      "blob_1m_p50_ms": null,
+      "blob_8m_mb_per_s": null,
+      "stream_64x64k_ms": null,
+      "image_bmp_p50_ms": null
+    },
+    "runs": [
+      {
+        "run": 1,
+        "pre_main_ms": 21.1,
+        "setup_ms": 408.7,
+        "js_start_ms": 428.0,
+        "first_frame_ms": 436.0,
+        "process_to_frame_ms": 457.1,
+        "private_ws_mb": 49.0,
+        "processes": "ox-office=49",
+        "ui": {
+          "pages": 966,
+          "renderer": "cpu"
+        }
+      },
+      {
+        "run": 2,
+        "pre_main_ms": 14.6,
+        "setup_ms": 402.7,
+        "js_start_ms": 414.4,
+        "first_frame_ms": 421.3,
+        "process_to_frame_ms": 435.9,
+        "private_ws_mb": 49.1,
+        "processes": "ox-office=49.1",
+        "ui": {
+          "pages": 966,
+          "renderer": "cpu"
+        }
+      },
+      {
+        "run": 3,
+        "pre_main_ms": 18.8,
+        "setup_ms": 425.1,
+        "js_start_ms": 442.1,
+        "first_frame_ms": 451.5,
+        "process_to_frame_ms": 470.3,
+        "private_ws_mb": 49.0,
+        "processes": "ox-office=49",
+        "ui": {
+          "pages": 966,
+          "renderer": "cpu"
+        }
+      },
+      {
+        "run": 4,
+        "pre_main_ms": 14.5,
+        "setup_ms": 405.4,
+        "js_start_ms": 421.2,
+        "first_frame_ms": 426.7,
+        "process_to_frame_ms": 441.3,
+        "private_ws_mb": 49.0,
+        "processes": "ox-office=49",
+        "ui": {
+          "pages": 966,
+          "renderer": "cpu"
+        }
+      }
+    ]
+  },
+  {
+    "date": "2026-10-13T23:15:31",
+    "rev": "e8d85b2",
+    "exe": "release",
+    "label": "app-v0.1-small",
+    "browser_args": "",
+    "summary": {
+      "first_process_to_frame_ms": 80.2,
+      "warm_median_process_to_frame_ms": 83.9,
+      "warm_median_private_ws_mb": 16.7,
+      "ping_p50_ms": null,
+      "ping_p99_ms": null,
+      "blob_1m_p50_ms": null,
+      "blob_8m_mb_per_s": null,
+      "stream_64x64k_ms": null,
+      "image_bmp_p50_ms": null
+    },
+    "runs": [
+      {
+        "run": 1,
+        "pre_main_ms": 13.6,
+        "setup_ms": 46.5,
+        "js_start_ms": 58.9,
+        "first_frame_ms": 66.5,
+        "process_to_frame_ms": 80.2,
+        "private_ws_mb": 16.7,
+        "processes": "ox-office=16.7",
+        "ui": {
+          "pages": 1,
+          "renderer": "cpu"
+        }
+      },
+      {
+        "run": 2,
+        "pre_main_ms": 13.5,
+        "setup_ms": 47.2,
+        "js_start_ms": 63.5,
+        "first_frame_ms": 69.5,
+        "process_to_frame_ms": 83.0,
+        "private_ws_mb": 16.7,
+        "processes": "ox-office=16.7",
+        "ui": {
+          "pages": 1,
+          "renderer": "cpu"
+        }
+      },
+      {
+        "run": 3,
+        "pre_main_ms": 14.1,
+        "setup_ms": 48.1,
+        "js_start_ms": 62.2,
+        "first_frame_ms": 69.9,
+        "process_to_frame_ms": 83.9,
+        "private_ws_mb": 16.7,
+        "processes": "ox-office=16.7",
+        "ui": {
+          "pages": 1,
+          "renderer": "cpu"
+        }
+      },
+      {
+        "run": 4,
+        "pre_main_ms": 27.2,
+        "setup_ms": 49.4,
+        "js_start_ms": 63.8,
+        "first_frame_ms": 72.6,
+        "process_to_frame_ms": 99.8,
+        "private_ws_mb": 16.7,
+        "processes": "ox-office=16.7",
+        "ui": {
+          "pages": 1,
+          "renderer": "cpu"
+        }
+      }
+    ]
   }
 ]

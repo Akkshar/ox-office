@@ -12,5 +12,8 @@ wp-model.workspace = true
 quick-xml = "0.42"
 thiserror = "2"
 
+[dev-dependencies]
+wp-edit.workspace = true
+
 [lints]
 workspace = true
