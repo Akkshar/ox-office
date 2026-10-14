@@ -32,7 +32,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{CursorIcon, Window, WindowId};
 use wp_docx::{BUILTIN_STYLES, DocxFile};
-use wp_edit::{CellRef, Change, CommentAnchor, Editor, Pos, Selection, TableOp};
+use wp_edit::{CellRef, Change, CommentAnchor, Editor, Pos, Selection, TableOp, Tracking};
 use wp_layout::{DocPos, Engine, style};
 use wp_model::{
     Align, Block, FontName, HIGHLIGHTS, NumFormat, NumRef, ParaEdit, RunEdit, StyleKind, VertAlign,
@@ -318,6 +318,9 @@ impl App {
         self.doc_version += 1;
         self.editor = Editor::new();
         self.editor.sel = Selection::caret(Editor::first_pos(&self.file.doc));
+        if self.file.doc.settings.track_revisions {
+            self.editor.tracking = Some(Self::tracking_now());
+        }
         self.engine.layout(&self.file.doc);
         self.page_cache.clear();
         self.images.clear();
@@ -1029,6 +1032,10 @@ impl App {
                 "hyperlink" => self.open_prompt(prompt::Kind::Hyperlink),
                 "remove_link" => self.set_hyperlink(""),
                 "delete_comment" => self.delete_comment(),
+                "track_changes" => self.toggle_tracking(),
+                "show_markup" => self.toggle_markup(),
+                "accept_all" => self.resolve_all(true),
+                "reject_all" => self.resolve_all(false),
                 "toggle_comments" => {
                     self.show_comments = !self.show_comments;
                     self.update_geometry();
@@ -1388,6 +1395,52 @@ impl App {
         self.apply(c);
     }
 
+    fn tracking_now() -> Tracking {
+        Tracking {
+            author: comments_ui::author().0.clone(),
+            date: comments_ui::now_iso(),
+        }
+    }
+
+    fn toggle_tracking(&mut self) {
+        self.editor.tracking = match self.editor.tracking {
+            Some(_) => None,
+            None => Some(Self::tracking_now()),
+        };
+        self.flash(if self.editor.tracking.is_some() {
+            "Track Changes on"
+        } else {
+            "Track Changes off"
+        });
+    }
+
+    fn toggle_markup(&mut self) {
+        let hide = !self.engine.hide_markup();
+        self.engine.set_hide_markup(hide);
+        self.engine.layout(&self.file.doc);
+        self.page_cache.clear();
+        self.update_geometry();
+        self.flash(if hide {
+            "Showing the document without markup"
+        } else {
+            "Showing all markup"
+        });
+    }
+
+    fn resolve_all(&mut self, accept: bool) {
+        let c = self.editor.resolve_all(&mut self.file.doc, accept);
+        if c.is_none() {
+            self.flash("No tracked changes");
+            return;
+        }
+        self.apply(c);
+        self.flash(if accept {
+            "Accepted all changes"
+        } else {
+            "Rejected all changes"
+        });
+    }
+
     fn delete_comment(&mut self) {
         let Some(id) = self.comment_at_caret() else {
             self.flash("Put the cursor in a commented range to delete its comment");
@@ -1638,6 +1691,7 @@ impl App {
                     "n" => "new",
                     "o" => "open",
                     "s" if shift => "save_as",
+                    "t" if shift => "track_changes",
                     "s" => "save",
                     "e" if shift => "export_pdf",
                     "e" => "align_center",
@@ -1914,9 +1968,14 @@ impl App {
             self.status = None;
         }
         let left_text = format!(
-            "Page {page_no} of {n}    {} word{}",
+            "Page {page_no} of {n}    {} word{}{}",
             self.words,
-            if self.words == 1 { "" } else { "s" }
+            if self.words == 1 { "" } else { "s" },
+            if self.editor.tracking.is_some() {
+                "    Track Changes: On"
+            } else {
+                ""
+            }
         );
         let link = self
             .link_at_caret()
@@ -2161,6 +2220,11 @@ fn build_menu() -> Menu {
         &item("comment", "New &Comment\u{2026}", Some("CmdOrCtrl+Alt+M")),
         &item("delete_comment", "&Delete Comment", None),
         &item("toggle_comments", "&Show Comments", None),
+        &sep(),
+        &item("track_changes", "&Track Changes", Some("CmdOrCtrl+Shift+T")),
+        &item("show_markup", "Show &Markup", None),
+        &item("accept_all", "&Accept All Changes", None),
+        &item("reject_all", "Re&ject All Changes", None),
     ]);
     let help = Submenu::new("&Help", true);
     let _ = help.append_items(&[&item("about", "&About ox-office", None)]);

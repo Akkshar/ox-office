@@ -303,6 +303,7 @@ fn run_from_node(
     let mut s = String::new();
     let mut object: Option<ObjectKind> = None;
     let mut hidden = false;
+    let mut deleted = false;
     let props = || Arc::new(r.w("rPr").map(parse_rpr).unwrap_or_default());
     for c in &r.children {
         match (c.ns, c.local.as_str()) {
@@ -353,6 +354,10 @@ fn run_from_node(
                 });
             }
             (Ns::W, "t") => s.push_str(&c.text),
+            (Ns::W, "delText") => {
+                deleted = true;
+                s.push_str(&c.text);
+            }
             (Ns::W, "tab" | "ptab") => s.push('\t'),
             (Ns::W, "br") => s.push(match c.attr("type") {
                 Some("page") => '\u{c}',
@@ -373,6 +378,13 @@ fn run_from_node(
             // VML pictures, OLE objects, field codes, deleted text, note references, …
             _ => hidden = true,
         }
+    }
+    if deleted && object.is_none() && !hidden {
+        object = Some(ObjectKind::Deleted {
+            text: std::mem::take(&mut s),
+            props: props(),
+            rpr_raw: r.w("rPr").map(|n| raw(n.raw(src))),
+        });
     }
     // The result of a PAGE / NUMPAGES field: the first result run stands for the number.
     if object.is_none()

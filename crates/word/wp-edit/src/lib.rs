@@ -17,12 +17,14 @@ mod nav;
 mod ops;
 mod search;
 mod table;
+mod track;
 
 pub use comments::{CommentAnchor, comment_anchors};
 pub use link::link_at;
 pub use nav::{para, paras_between};
 pub use search::find_all;
 pub use table::TableOp;
+pub use track::Tracking;
 
 /// A paragraph inside a table cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -117,6 +119,10 @@ pub struct Editor {
     saved_at: Option<usize>,
     /// Formatting chosen with an empty selection, applied to the next typed text.
     pending: Vec<RunEdit>,
+    /// Record edits as tracked changes (by this author).
+    pub tracking: Option<Tracking>,
+    /// Next revision id for recorded changes.
+    rev_id: u32,
 }
 
 impl Default for Editor {
@@ -133,6 +139,8 @@ impl Editor {
             redo: Vec::new(),
             saved_at: Some(0),
             pending: Vec::new(),
+            tracking: None,
+            rev_id: 900_000,
         }
     }
 

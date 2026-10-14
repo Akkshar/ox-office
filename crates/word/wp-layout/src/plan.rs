@@ -9,7 +9,10 @@ use std::collections::HashMap;
 
 use ox_fonts::{FaceId, FontDb};
 use ox_text::{ShapedGlyph, ShaperCache};
-use wp_model::{Align, Child, Document, ObjectKind, ParaProps, Paragraph, TabStop, VertAlign};
+use wp_model::{
+    Align, Child, Document, MarkerKind, ObjectKind, ParaProps, Paragraph, RevKind, RunProps,
+    TabStop, VertAlign, revision_of,
+};
 
 use crate::style::{Label, TextStyle, para_props, para_run_base, run_props, text_style};
 
@@ -86,6 +89,29 @@ pub struct Fields {
     pub this_note: Option<String>,
     /// (page number, total pages) when laying out a header or footer for a page.
     pub page: Option<(u32, u32)>,
+    /// Hide tracked changes (show the text as if they were accepted).
+    pub hide_markup: bool,
+}
+
+/// Colours for revision authors (as Word cycles through per-author colours).
+const REVISION_COLORS: [u32; 4] = [0xc00000, 0x2e74b5, 0x7030a0, 0x00803c];
+
+fn author_color(author: Option<&str>) -> u32 {
+    let h = author
+        .unwrap_or("")
+        .bytes()
+        .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
+    REVISION_COLORS[h as usize % REVISION_COLORS.len()]
+}
+
+/// Shows a tracked change: insertions underlined, deletions struck through, in the author's
+/// colour.
+fn mark_revision(r: &mut RunProps, kind: RevKind, color: u32) {
+    match kind {
+        RevKind::Inserted => r.underline = Some(true),
+        RevKind::Deleted => r.strike = Some(true),
+    }
+    r.color = Some(Some(color));
 }
 
 /// Context a paragraph sits in.
@@ -153,15 +179,34 @@ pub fn plan_paragraph(
     // Runs and objects.
     let mut at = 0usize;
     let mut last_style = plan.mark_style;
+    // Open containers: the revision kind and colour of tracked changes.
+    let mut revs: Vec<Option<(RevKind, u32)>> = Vec::new();
     for c in &p.children {
         let len = c.text_len() as usize;
+        let rev = revs.iter().rev().find_map(|r| *r);
         match c {
+            Child::Marker {
+                raw,
+                kind: MarkerKind::Open,
+            } => revs.push(revision_of(raw).map(|(k, a)| (k, author_color(a.as_deref())))),
+            Child::Marker {
+                kind: MarkerKind::Close,
+                ..
+            } => {
+                revs.pop();
+            }
             Child::Run { props, .. } if len > 0 => {
-                let r = run_props(doc, &base, props);
+                let mut r = run_props(doc, &base, props);
+                let gone = matches!(rev, Some((RevKind::Deleted, _))) && ctx.fields.hide_markup;
+                if let Some((kind, color)) = rev
+                    && !ctx.fields.hide_markup
+                {
+                    mark_revision(&mut r, kind, color);
+                }
                 let style = text_style(doc, fonts, &r);
                 let si = plan.style_index(style.clone());
                 last_style = si;
-                if !style.hidden {
+                if !style.hidden && !gone {
                     push_text_segs(
                         &mut plan,
                         fonts,
@@ -204,6 +249,20 @@ pub fn plan_paragraph(
                 let r = run_props(doc, &base, props);
                 push_alt(&mut plan, fonts, text, at, len, &r, doc);
             }
+            Child::Object {
+                kind: ObjectKind::Deleted { text, props, .. },
+                ..
+            } => {
+                let mut r = run_props(doc, &base, props);
+                let color = rev.map_or(REVISION_COLORS[0], |r| r.1);
+                mark_revision(&mut r, RevKind::Deleted, color);
+                let text = if ctx.fields.hide_markup {
+                    String::new()
+                } else {
+                    text.clone()
+                };
+                push_alt(&mut plan, fonts, text, at, len, &r, doc);
+            }
             Child::Object { kind, .. } => {
                 let (w, h, image) = match kind {
                     ObjectKind::Image {
@@ -217,7 +276,7 @@ pub fn plan_paragraph(
                     } => (*width_pt, *height_pt, None),
                     ObjectKind::NoteRef { .. }
                     | ObjectKind::PageField { .. }
-                    | ObjectKind::Deleted(_)
+                    | ObjectKind::Deleted { .. }
                     | ObjectKind::Hidden => (0.0, 0.0, None),
                 };
                 if len > 0 {

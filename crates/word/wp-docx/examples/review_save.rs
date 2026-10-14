@@ -98,6 +98,43 @@ fn main() {
         f.save_as(out.join("comments-existing.docx")).unwrap();
     }
 
+    // Track changes: record insertions, deletions and a joined paragraph.
+    let mut f = wp_docx::blank().unwrap();
+    let mut ed = Editor::new();
+    ed.sel = Selection::caret(Editor::first_pos(&f.doc));
+    ed.insert(&mut f.doc, "Original text here.").unwrap();
+    ed.split(&mut f.doc).unwrap();
+    ed.insert(&mut f.doc, "Second paragraph.").unwrap();
+    ed.mark_saved();
+    ed.tracking = Some(wp_edit::Tracking {
+        author: "ox tester".into(),
+        date: "2026-10-14T12:00:00Z".into(),
+    });
+    ed.sel = Selection::caret(Pos::body(0, 9));
+    ed.insert(&mut f.doc, "new & ").unwrap();
+    ed.sel = Selection {
+        anchor: Pos::body(0, 0),
+        focus: Pos::body(0, 9),
+    };
+    ed.delete(&mut f.doc, false).unwrap();
+    let end = wp_edit::para(&f.doc, Pos::body(0, 0)).unwrap().text.len();
+    ed.sel = Selection::caret(Pos::body(0, end));
+    ed.delete(&mut f.doc, true).unwrap();
+    ed.sel = Selection::caret(Pos::body(1, 6));
+    ed.split(&mut f.doc).unwrap();
+    f.save_as(out.join("track-new.docx")).unwrap();
+    let mut accepted = wp_docx::open(out.join("track-new.docx")).unwrap();
+    Editor::new().resolve_all(&mut accepted.doc, true).unwrap();
+    accepted.save_as(out.join("track-accepted.docx")).unwrap();
+
+    // Word's own revisions (torture.docx): accept all, reject all.
+    for (accept, name) in [(true, "track-word-accepted.docx"), (false, "track-word-rejected.docx")] {
+        if let Ok(mut f) = wp_docx::open(existing.with_file_name("torture.docx")) {
+            Editor::new().resolve_all(&mut f.doc, accept).unwrap();
+            f.save_as(out.join(name)).unwrap();
+        }
+    }
+
     for name in ["links-new.docx", "links-existing.docx"] {
         let again = wp_docx::open(out.join(name)).unwrap();
         let n: usize = again

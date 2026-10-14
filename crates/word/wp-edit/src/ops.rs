@@ -79,7 +79,7 @@ impl Editor {
     }
 
     /// Splits the paragraph at `at` inside its container; returns the start of the new one.
-    fn split_at(doc: &mut Document, at: Pos, w: &str) -> Option<Pos> {
+    pub(crate) fn split_at(doc: &mut Document, at: Pos, w: &str) -> Option<Pos> {
         let (blocks, idx) = container_mut(doc, at)?;
         let Block::Para(p) = blocks.get_mut(idx)? else {
             return None;
@@ -94,6 +94,9 @@ impl Editor {
         let text = clean(&text.replace("\r\n", "\n").replace('\r', "\n"));
         if text.is_empty() || !self.sel_editable(doc) {
             return None;
+        }
+        if self.tracking.is_some() {
+            return self.insert_tracked_text(doc, &text);
         }
         let kind =
             if self.sel.is_empty() && !text.contains('\n') && !text.contains(char::is_whitespace) {
@@ -142,6 +145,9 @@ impl Editor {
         if !self.sel_editable(doc) {
             return None;
         }
+        if self.tracking.is_some() {
+            return self.split_tracked(doc);
+        }
         let w = doc.w_prefix.clone();
         Some(self.edit(doc, self.sel_range(), Kind::Other, |doc, sel| {
             Self::delete_selection_in(doc, sel);
@@ -153,6 +159,9 @@ impl Editor {
 
     /// Backspace (`forward == false`) or Delete (`forward == true`).
     pub fn delete(&mut self, doc: &mut Document, forward: bool) -> Option<Change> {
+        if self.tracking.is_some() {
+            return self.delete_tracked(doc, forward);
+        }
         if !self.sel.is_empty() {
             if !self.sel_editable(doc) {
                 return None;

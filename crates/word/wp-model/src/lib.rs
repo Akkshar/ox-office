@@ -18,6 +18,7 @@ mod comment;
 mod edit;
 mod format;
 mod link;
+mod revision;
 mod table;
 mod xml;
 
@@ -25,6 +26,7 @@ pub use comment::{CommentMark, comment_mark};
 pub use edit::balance_markers;
 pub use format::{HIGHLIGHTS, ParaEdit, RunEdit, edit_run_props};
 pub use link::{Link, escape_attr, link_tag, tag_attrs};
+pub use revision::{MarkFate, RevKind, rev_mark, rev_tag, revision_of};
 pub use xml::escape_text;
 
 /// A verbatim XML fragment from the source document.
@@ -398,6 +400,8 @@ pub struct Settings {
     pub default_tab_pt: f32,
     /// Odd and even pages have different headers and footers (`w:evenAndOddHeaders`).
     pub even_and_odd_headers: bool,
+    /// Track changes is on (`w:trackRevisions`).
+    pub track_revisions: bool,
 }
 
 impl Default for Settings {
@@ -405,6 +409,7 @@ impl Default for Settings {
         Settings {
             default_tab_pt: 36.0,
             even_and_odd_headers: false,
+            track_revisions: false,
         }
     }
 }
@@ -436,7 +441,11 @@ pub enum ObjectKind {
         props: Arc<RunProps>,
     },
     /// Tracked deleted text (`w:del/w:r/w:delText`), drawn struck through when markup is shown.
-    Deleted(String),
+    Deleted {
+        text: String,
+        props: Arc<RunProps>,
+        rpr_raw: Option<Raw>,
+    },
     /// Zero-width, not displayed: field codes, floating drawings, etc.
     Hidden,
 }

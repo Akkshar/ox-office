@@ -203,6 +203,15 @@ impl Engine {
         &self.pages
     }
 
+    /// Shows or hides tracked changes (call [`Engine::layout`] afterwards).
+    pub fn set_hide_markup(&mut self, hide: bool) {
+        self.fields.hide_markup = hide;
+    }
+
+    pub fn hide_markup(&self) -> bool {
+        self.fields.hide_markup
+    }
+
     pub fn page_count(&self) -> usize {
         self.pages.len()
     }

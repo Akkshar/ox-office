@@ -251,5 +251,6 @@ pub fn parse_settings(xml: &[u8]) -> Result<Settings> {
         s.default_tab_pt = t;
     }
     s.even_and_odd_headers = crate::props::toggle(&r, "evenAndOddHeaders").unwrap_or(false);
+    s.track_revisions = crate::props::toggle(&r, "trackRevisions").unwrap_or(false);
     Ok(s)
 }

@@ -50,7 +50,7 @@ pub enum ParaEdit {
 }
 
 /// CT_RPr child order (paragraph-mark revision elements come first).
-const RPR_ORDER: &[&str] = &[
+pub(crate) const RPR_ORDER: &[&str] = &[
     "ins",
     "del",
     "moveFrom",
@@ -98,7 +98,7 @@ const RPR_ORDER: &[&str] = &[
 ];
 
 /// CT_PPr child order.
-const PPR_ORDER: &[&str] = &[
+pub(crate) const PPR_ORDER: &[&str] = &[
     "pStyle",
     "keepNext",
     "keepLines",
@@ -271,6 +271,11 @@ pub(crate) const TCPR_ORDER: &[&str] = &[
     "cellMerge",
     "tcPrChange",
 ];
+
+/// The raw XML of child `child` of property element `name` (e.g. `rPr` inside `pPr`).
+pub(crate) fn child_raw(raw: &[u8], w: &str, name: &str, child: &str) -> Option<Vec<u8>> {
+    Elem::parse(raw, w, name).get(child).map(<[u8]>::to_vec)
+}
 
 /// Replaces (or removes) child `child` of the property element `name` (e.g. `tcPr`).
 pub(crate) fn patch_child(
