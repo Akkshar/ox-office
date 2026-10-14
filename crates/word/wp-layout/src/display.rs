@@ -10,11 +10,31 @@ use crate::page::{PageItem, ParaLay};
 use crate::plan::{GKind, LABEL, PGlyph, SegKind};
 use crate::{Engine, lay_at, para_at};
 
-/// A caret position: a body paragraph (by block index) and a byte offset in its text.
+/// A caret position: an editable paragraph — a body paragraph (by block index) or a paragraph
+/// in a cell of a body-level table (`cell` = row, column, paragraph index) — and a byte offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct DocPos {
     pub block: usize,
+    pub cell: Option<(usize, usize, usize)>,
     pub offset: usize,
+}
+
+impl DocPos {
+    fn path(&self) -> Option<[u32; 3]> {
+        self.cell.map(|(r, c, p)| [r as u32, c as u32, p as u32])
+    }
+
+    fn from_item(block: u32, nested: Option<&[u32]>, offset: usize) -> Self {
+        let cell = nested.and_then(|n| match n {
+            [r, c, p] => Some((*r as usize, *c as usize, *p as usize)),
+            _ => None,
+        });
+        DocPos {
+            block: block as usize,
+            cell,
+            offset,
+        }
+    }
 }
 
 /// Caret geometry in page points.
@@ -134,8 +154,20 @@ impl Engine {
         s as usize..(s + c) as usize
     }
 
+    /// Whether a page line belongs to an editable paragraph (body, or a body-level table cell).
+    fn editable_item(&self, block: u32, nested: Option<&[u32]>) -> bool {
+        match nested {
+            None => true,
+            Some(n) => {
+                n.len() == 3
+                    && matches!(self.blocks.get(block as usize), Some(crate::page::BlockLay::Table(t)) if t.editable)
+            }
+        }
+    }
+
     fn line_for(&self, pos: DocPos) -> Option<usize> {
         let range = self.block_line_range(pos.block);
+        let want = pos.path();
         let mut best = None;
         for li in range {
             let (page, item) = self.line_order[li];
@@ -146,6 +178,9 @@ impl Engine {
                 ..
             } = &self.pages[page as usize].items[item as usize]
             {
+                if nested.as_deref() != want.as_ref().map(|w| &w[..]) {
+                    continue;
+                }
                 let lay = lay_at(&self.blocks, *block, nested.as_deref())?;
                 if lay.layout.lines[*line as usize].byte_start as usize <= pos.offset
                     || best.is_none()
@@ -177,14 +212,19 @@ impl Engine {
         let mut best: Option<(f32, usize)> = None;
         for (i, it) in pg.items.iter().enumerate() {
             if let PageItem::Line {
-                nested: None,
+                nested,
                 block,
                 line,
                 y: ly,
-                ..
+                x: lx,
             } = it
             {
-                let lay = lay_at(&self.blocks, *block, None)?;
+                if !self.editable_item(*block, nested.as_deref()) {
+                    continue;
+                }
+                let lay = lay_at(&self.blocks, *block, nested.as_deref())?;
+                // Prefer lines whose container spans the x position (table cells side by side).
+                let in_column = x >= *lx - 2.0 && x <= *lx + lay.width + 2.0;
                 let h = lay.layout.lines[*line as usize].height;
                 let d = if y < *ly {
                     *ly - y
@@ -193,6 +233,7 @@ impl Engine {
                 } else {
                     0.0
                 };
+                let d = if in_column { d } else { d + 10_000.0 };
                 if best.is_none_or(|(bd, _)| d < bd) {
                     best = Some((d, i));
                 }
@@ -203,11 +244,12 @@ impl Engine {
     }
 
     fn hit_line(&mut self, doc: &Document, page: usize, item: usize, x: f32) -> Option<DocPos> {
-        let block = match &self.pages[page].items[item] {
-            PageItem::Line { block, .. } => *block as usize,
+        let (block, nested) = match &self.pages[page].items[item] {
+            PageItem::Line { block, nested, .. } => (*block, nested.clone()),
             PageItem::Rect { .. } => return None,
         };
-        let text_len = para_at(doc, block as u32, None)?.text.len();
+        let text_len = para_at(doc, block, nested.as_deref())?.text.len();
+        let at = |offset: usize| DocPos::from_item(block, nested.as_deref(), offset);
         let next_start = self.next_line_start(page, item);
         let ctx = self.line_ctx(doc, page, item)?;
         let local = x - ctx.x;
@@ -219,16 +261,10 @@ impl Engine {
             }
             let (gx, adv) = pos[k];
             if local < gx + adv / 2.0 || matches!(g.kind, GKind::LineBreak | GKind::PageBreak) {
-                return Some(DocPos {
-                    block,
-                    offset: g.cluster as usize,
-                });
+                return Some(at(g.cluster as usize));
             }
         }
-        Some(DocPos {
-            block,
-            offset: line_end_offset(&ctx, text_len, next_start),
-        })
+        Some(at(line_end_offset(&ctx, text_len, next_start)))
     }
 
     fn next_line_start(&self, page: usize, item: usize) -> Option<usize> {
@@ -268,7 +304,9 @@ impl Engine {
             return pos;
         };
         let (page, item) = self.line_order[li];
-        let text_len = para_at(doc, pos.block as u32, None).map_or(0, |p| p.text.len());
+        let path = pos.path();
+        let text_len = para_at(doc, pos.block as u32, path.as_ref().map(|p| &p[..]))
+            .map_or(0, |p| p.text.len());
         let next_start = self.next_line_start(page as usize, item as usize);
         let Some(ctx) = self.line_ctx(doc, page as usize, item as usize) else {
             return pos;
@@ -279,8 +317,8 @@ impl Engine {
             ctx.line.byte_start as usize
         };
         DocPos {
-            block: pos.block,
             offset: offset.min(text_len),
+            ..pos
         }
     }
 

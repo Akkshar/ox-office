@@ -253,6 +253,7 @@ impl Engine {
                     x: geo.x,
                     rows,
                     borders: geo.borders,
+                    editable: t.editable,
                 })
             }
             Block::Group { blocks, .. } => BlockLay::Group(

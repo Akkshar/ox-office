@@ -55,6 +55,8 @@ pub struct TableLay {
     pub x: f32,
     pub rows: Vec<RowLay>,
     pub borders: bool,
+    /// A body-level table whose cell paragraphs can be edited.
+    pub editable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -394,6 +396,8 @@ impl Pager {
     }
 
     fn place_table(&mut self, t: &TableLay, block: u32, path: &[u32], x: f32, flow: bool) {
+        // Only paragraphs directly in cells of a body-level table take part in editing.
+        let editable = path.is_empty() && t.editable;
         for (ri, row) in t.rows.iter().enumerate() {
             if flow && !self.at_top() && self.y + row.height > self.bottom() + EPS {
                 self.new_page(true);
@@ -415,7 +419,7 @@ impl Pager {
                     for (bi, b) in c.blocks.iter().enumerate() {
                         let mut p = path.to_vec();
                         p.extend([ri as u32, ci as u32, bi as u32]);
-                        self.place_static(b, block, p, cx + c.margin_left, &mut cy);
+                        self.place_static(b, block, p, cx + c.margin_left, &mut cy, editable);
                     }
                 }
                 if t.borders {
@@ -456,18 +460,29 @@ impl Pager {
     }
 
     /// Places content that doesn't break across pages (table cells).
-    fn place_static(&mut self, b: &BlockLay, block: u32, path: Vec<u32>, x: f32, cy: &mut f32) {
+    fn place_static(
+        &mut self,
+        b: &BlockLay,
+        block: u32,
+        path: Vec<u32>,
+        x: f32,
+        cy: &mut f32,
+        editable: bool,
+    ) {
         match b {
             BlockLay::Para(p) => {
                 *cy += p.layout.space_before;
                 for (l, line) in p.layout.lines.iter().enumerate() {
-                    self.push(PageItem::Line {
+                    let at = self.push(PageItem::Line {
                         block,
                         nested: Some(path.clone().into()),
                         line: l as u32,
                         x,
                         y: *cy,
                     });
+                    if editable {
+                        self.line_order.push(at);
+                    }
                     *cy += line.height;
                 }
                 *cy += p.layout.space_after;
@@ -483,7 +498,7 @@ impl Pager {
                 for (i, b) in g.iter().enumerate() {
                     let mut p = path.clone();
                     p.push(i as u32);
-                    self.place_static(b, block, p, x, cy);
+                    self.place_static(b, block, p, x, cy, false);
                 }
             }
             BlockLay::None => {}

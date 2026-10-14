@@ -167,7 +167,10 @@ pub fn plan_paragraph(
                         width_pt,
                         height_pt,
                     } => (*width_pt, *height_pt, None),
-                    ObjectKind::Hidden => (0.0, 0.0, None),
+                    // Note references and tracked deletions are drawn as text (see below).
+                    ObjectKind::NoteRef { .. } | ObjectKind::Deleted(_) | ObjectKind::Hidden => {
+                        (0.0, 0.0, None)
+                    }
                 };
                 if len > 0 {
                     // Keep pictures within the line width.

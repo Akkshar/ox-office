@@ -377,23 +377,46 @@ fn table_from_node(t: &Node, src: &[u8]) -> Table {
                 .collect()
         })
         .unwrap_or_default();
+    // Editable only if every child is something we regenerate: tblPr, tblGrid, rows whose
+    // children are tblPrEx/trPr followed by cells.
+    let mut editable = t
+        .children
+        .iter()
+        .all(|c| c.ns == Ns::W && matches!(c.local.as_str(), "tblPr" | "tblGrid" | "tr"));
     let rows = t
         .ws("tr")
-        .map(|tr| Row {
-            height: tr.w("trPr").and_then(|p| p.w("trHeight")).and_then(|h| {
-                Some((
-                    h.attr("val").and_then(twips)?,
-                    h.attr("hRule") == Some("exact"),
-                ))
-            }),
-            cells: tr.ws("tc").map(|tc| cell_from_node(tc, src)).collect(),
+        .map(|tr| {
+            let mut pre = Vec::new();
+            let mut seen_cell = false;
+            for c in &tr.children {
+                match (c.ns, c.local.as_str()) {
+                    (Ns::W, "tc") => seen_cell = true,
+                    (Ns::W, "tblPrEx" | "trPr") if !seen_cell => pre.push(raw(c.raw(src))),
+                    _ => editable = false,
+                }
+            }
+            Row {
+                open_tag: raw(&src[tr.start..tr.tag_end]),
+                pre,
+                height: tr.w("trPr").and_then(|p| p.w("trHeight")).and_then(|h| {
+                    Some((
+                        h.attr("val").and_then(twips)?,
+                        h.attr("hRule") == Some("exact"),
+                    ))
+                }),
+                cells: tr.ws("tc").map(|tc| cell_from_node(tc, src)).collect(),
+            }
         })
         .collect();
     Table {
-        source: raw(t.raw(src)),
+        source: Some(raw(t.raw(src))),
+        open_tag: raw(&src[t.start..t.tag_end]),
+        tblpr_raw: t.w("tblPr").map(|n| raw(n.raw(src))),
+        grid_raw: t.w("tblGrid").map(|n| raw(n.raw(src))),
         props,
         grid,
         rows,
+        editable,
     }
 }
 
@@ -408,6 +431,8 @@ fn cell_from_node(tc: &Node, src: &[u8]) -> Cell {
     let pr = tc.w("tcPr");
     let get = |k: &str| pr.and_then(|p| p.w(k));
     Cell {
+        open_tag: raw(&src[tc.start..tc.tag_end]),
+        tcpr_raw: pr.map(|n| raw(n.raw(src))),
         span: get("gridSpan")
             .and_then(|g| g.attr("val"))
             .and_then(|v| v.parse().ok())
@@ -426,7 +451,13 @@ fn cell_from_node(tc: &Node, src: &[u8]) -> Cell {
             .and_then(|s| s.attr("fill"))
             .filter(|f| *f != "auto")
             .and_then(hex_color),
-        blocks: blocks_from(tc, src),
+        // Every child but tcPr is content; unknown ones (bookmarks, …) are kept raw.
+        blocks: tc
+            .children
+            .iter()
+            .filter(|c| !c.is(Ns::W, "tcPr"))
+            .map(|c| block_from_node(c, src))
+            .collect(),
     }
 }
 

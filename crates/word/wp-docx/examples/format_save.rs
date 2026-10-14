@@ -52,6 +52,7 @@ fn main() {
         let paras = paragraphs(&f.doc);
         let caret = |b: usize| {
             Selection::caret(Pos {
+                cell: None,
                 block: b,
                 offset: 0,
             })
@@ -82,10 +83,12 @@ fn main() {
             if let (Some(&s), Some(&e2)) = (starts.get(i * 2), starts.get(i * 2 + 1)) {
                 ed.sel = Selection {
                     anchor: Pos {
+                        cell: None,
                         block: p1,
                         offset: s,
                     },
                     focus: Pos {
+                        cell: None,
                         block: p1,
                         offset: e2,
                     },
@@ -104,10 +107,12 @@ fn main() {
             let bullets = f.ensure_list(true);
             ed.sel = Selection {
                 anchor: Pos {
+                    cell: None,
                     block: paras[2],
                     offset: 0,
                 },
                 focus: Pos {
+                    cell: None,
                     block: paras[3],
                     offset: 0,
                 },
@@ -124,6 +129,7 @@ fn main() {
 
         // Typed text with pending formatting.
         ed.sel = Selection::caret(Pos {
+            cell: None,
             block: p1,
             offset: 0,
         });
@@ -137,6 +143,7 @@ fn main() {
             unreachable!()
         };
         ed.sel = Selection::caret(Pos {
+            cell: None,
             block: p1,
             offset: p.text.len(),
         });

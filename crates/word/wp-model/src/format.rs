@@ -248,6 +248,46 @@ impl Elem {
     }
 }
 
+/// CT_TcPr child order.
+pub(crate) const TCPR_ORDER: &[&str] = &[
+    "cnfStyle",
+    "tcW",
+    "gridSpan",
+    "hMerge",
+    "vMerge",
+    "tcBorders",
+    "shd",
+    "noWrap",
+    "tcMar",
+    "textDirection",
+    "tcFitText",
+    "vAlign",
+    "hideMark",
+    "headers",
+    "cellIns",
+    "cellDel",
+    "cellMerge",
+    "tcPrChange",
+];
+
+/// Replaces (or removes) child `child` of the property element `name` (e.g. `tcPr`).
+pub(crate) fn patch_child(
+    raw: Option<&[u8]>,
+    w: &str,
+    name: &str,
+    order: &[&str],
+    child: &str,
+    value: Option<Vec<u8>>,
+) -> Option<Raw> {
+    let mut el = raw.map_or_else(|| Elem::new(w, name), |r| Elem::parse(r, w, name));
+    el.set(order, child, value);
+    (!el.children.is_empty()).then(|| el.to_raw())
+}
+
+pub(crate) fn element(w: &str, name: &str, attrs: &[(&str, String)]) -> Vec<u8> {
+    empty_el(w, name, attrs)
+}
+
 fn escape_attr(v: &str) -> String {
     v.replace('&', "&amp;")
         .replace('"', "&quot;")

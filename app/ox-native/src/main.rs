@@ -32,7 +32,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{CursorIcon, Window, WindowId};
 use wp_docx::{BUILTIN_STYLES, DocxFile};
-use wp_edit::{Change, Editor, Pos, Selection};
+use wp_edit::{CellRef, Change, Editor, Pos, Selection, TableOp};
 use wp_layout::{DocPos, Engine, style};
 use wp_model::{
     Align, Block, FontName, HIGHLIGHTS, NumFormat, NumRef, ParaEdit, RunEdit, StyleKind, VertAlign,
@@ -103,12 +103,14 @@ enum UserEvent {
 fn to_doc(p: Pos) -> DocPos {
     DocPos {
         block: p.block,
+        cell: p.cell.map(|c| (c.row, c.col, c.para)),
         offset: p.offset,
     }
 }
 fn to_pos(p: DocPos) -> Pos {
     Pos {
         block: p.block,
+        cell: p.cell.map(|(row, col, para)| CellRef { row, col, para }),
         offset: p.offset,
     }
 }
@@ -363,14 +365,23 @@ impl App {
     /// Effective formatting at the caret, for the toolbar.
     fn toolbar_state(&self) -> toolbar::State {
         let doc = &self.file.doc;
-        let Some((block, direct)) = self.editor.format_at_caret(doc) else {
+        let Some((pos, direct)) = self.editor.format_at_caret(doc) else {
             return Default::default();
         };
-        let Some(Block::Para(p)) = doc.body.get(block) else {
+        let Some(p) = wp_edit::para(doc, pos) else {
             return Default::default();
         };
-        let pp = style::para_props(doc, &p.props, None);
-        let base = style::para_run_base(doc, pp.style.as_deref(), None);
+        // Paragraphs in tables also inherit the table style.
+        let ts = match (pos.cell, doc.body.get(pos.block)) {
+            (Some(_), Some(Block::Table(t))) => t
+                .props
+                .style
+                .as_deref()
+                .or(doc.styles.default_table.as_deref()),
+            _ => None,
+        };
+        let pp = style::para_props(doc, &p.props, ts);
+        let base = style::para_run_base(doc, pp.style.as_deref(), ts);
         let r = style::run_props(doc, &base, &direct);
         let font = match &r.font_ascii {
             Some(FontName::Name(n)) => n.clone(),
@@ -692,6 +703,35 @@ impl App {
         self.apply(c);
     }
 
+    fn insert_table(&mut self, rows: usize, cols: usize) {
+        if self.editor.in_table() {
+            self.flash("Tables inside tables aren't supported yet");
+            return;
+        }
+        let style = self.file.ensure_style("TableGrid").then_some("TableGrid");
+        let block = self.editor.sel.focus.block;
+        let width = wp_layout::page::block_sections(&self.file.doc)
+            .get(block)
+            .map_or(self.file.doc.final_section.content_width(), |s| {
+                s.1.content_width()
+            });
+        let c = self
+            .editor
+            .insert_table(&mut self.file.doc, rows, cols, width, style);
+        self.apply(c);
+    }
+
+    fn table_op(&mut self, op: TableOp) {
+        if !self.editor.in_table() {
+            self.flash("Put the cursor in a table first");
+            return;
+        }
+        match self.editor.table_op(&mut self.file.doc, op) {
+            Some(c) => self.apply(Some(c)),
+            None => self.flash("Columns can't be changed in tables with merged cells yet"),
+        }
+    }
+
     fn step_size(&mut self, up: bool) {
         let cur = self.toolbar_state().size;
         let next = if up {
@@ -856,6 +896,13 @@ impl App {
                         self.para_edit(ParaEdit::LineSpacing(s));
                     }
                 }
+                "table" => {
+                    if let Some((r, c)) = value.split_once('x')
+                        && let (Ok(r), Ok(c)) = (r.parse(), c.parse())
+                    {
+                        self.insert_table(r, c);
+                    }
+                }
                 _ => {}
             }
         } else {
@@ -931,6 +978,13 @@ impl App {
                     let c = self.editor.insert(&mut self.file.doc, "\u{c}");
                     self.apply(c);
                 }
+                "row_above" => self.table_op(TableOp::RowAbove),
+                "row_below" => self.table_op(TableOp::RowBelow),
+                "col_left" => self.table_op(TableOp::ColumnLeft),
+                "col_right" => self.table_op(TableOp::ColumnRight),
+                "delete_row" => self.table_op(TableOp::DeleteRow),
+                "delete_col" => self.table_op(TableOp::DeleteColumn),
+                "delete_table" => self.table_op(TableOp::DeleteTable),
                 _ => {}
             }
         }
@@ -1078,6 +1132,11 @@ impl App {
                         self.editor.split(&mut self.file.doc)
                     };
                     self.apply(c);
+                }
+                NamedKey::Tab if self.editor.in_table() => {
+                    let c = self.editor.next_cell(&mut self.file.doc, shift);
+                    self.apply(c);
+                    self.ensure_caret_visible();
                 }
                 NamedKey::Tab => {
                     let c = self.editor.insert(&mut self.file.doc, "\t");
@@ -1470,10 +1529,42 @@ fn build_menu() -> Menu {
         &sep(),
         &styles,
     ]);
+    let table = Submenu::new("&Table", true);
+    let sizes = Submenu::new("&Insert Table", true);
+    for (r, c) in [
+        (1, 2),
+        (2, 2),
+        (2, 3),
+        (3, 3),
+        (3, 4),
+        (4, 4),
+        (5, 5),
+        (6, 4),
+        (8, 6),
+        (10, 4),
+    ] {
+        let _ = sizes.append(&item(
+            &format!("table:{r}x{c}"),
+            &format!("{r} rows \u{00d7} {c} columns"),
+            None,
+        ));
+    }
+    let _ = table.append_items(&[
+        &sizes,
+        &sep(),
+        &item("row_above", "Insert Row &Above", None),
+        &item("row_below", "Insert Row &Below", None),
+        &item("col_left", "Insert Column &Left", None),
+        &item("col_right", "Insert Column &Right", None),
+        &sep(),
+        &item("delete_row", "Delete Ro&w", None),
+        &item("delete_col", "Delete Colu&mn", None),
+        &item("delete_table", "&Delete Table", None),
+    ]);
     let help = Submenu::new("&Help", true);
     let _ = help.append_items(&[&item("about", "&About ox-office", None)]);
     let menu = Menu::new();
-    let _ = menu.append_items(&[&file, &edit, &view, &insert, &format, &help]);
+    let _ = menu.append_items(&[&file, &edit, &view, &insert, &format, &table, &help]);
     menu
 }
 

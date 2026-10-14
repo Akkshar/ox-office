@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 mod edit;
 mod format;
+mod table;
 mod xml;
 
 pub use edit::balance_markers;
@@ -395,7 +396,12 @@ pub enum ObjectKind {
     },
     /// A visible object we can't render yet (chart, equation, …); drawn as a box.
     Placeholder { width_pt: f32, height_pt: f32 },
-    /// Zero-width, not displayed: field codes, deleted text, floating drawings, etc.
+    /// A footnote or endnote reference mark (`w:footnoteReference`, `w:endnoteReference`, and
+    /// `w:footnoteRef` inside the note itself), drawn as its superscript number.
+    NoteRef { id: i64, endnote: bool },
+    /// Tracked deleted text (`w:del/w:r/w:delText`), drawn struck through when markup is shown.
+    Deleted(String),
+    /// Zero-width, not displayed: field codes, floating drawings, etc.
     Hidden,
 }
 
@@ -537,15 +543,24 @@ pub enum VMerge {
 
 #[derive(Debug, Clone, Default)]
 pub struct Cell {
+    /// `<w:tc …>` start tag.
+    pub open_tag: Raw,
+    /// `<w:tcPr>…</w:tcPr>`, written back verbatim.
+    pub tcpr_raw: Option<Raw>,
     pub span: u32,
     pub vmerge: VMerge,
     pub width_pt: Option<f32>,
     pub shading: Option<u32>,
+    /// Cell content; the last block is always a paragraph in valid documents.
     pub blocks: Vec<Block>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Row {
+    /// `<w:tr …>` start tag.
+    pub open_tag: Raw,
+    /// Children before the first cell (`w:tblPrEx`, `w:trPr`), verbatim.
+    pub pre: Vec<Raw>,
     pub cells: Vec<Cell>,
     /// Row height and whether it's exact (otherwise "at least").
     pub height: Option<(f32, bool)>,
@@ -573,11 +588,26 @@ pub struct TableProps {
 
 #[derive(Debug, Clone)]
 pub struct Table {
-    pub source: Raw,
+    /// The original `<w:tbl>…</w:tbl>`; cleared once the table or a cell is edited.
+    pub source: Option<Raw>,
+    /// `<w:tbl …>` start tag.
+    pub open_tag: Raw,
+    pub tblpr_raw: Option<Raw>,
+    /// `<w:tblGrid>`, verbatim until columns change (then regenerated from `grid`).
+    pub grid_raw: Option<Raw>,
     pub props: TableProps,
     /// Grid column widths in points.
     pub grid: Vec<f32>,
     pub rows: Vec<Row>,
+    /// The table has only the structure we can regenerate (tblPr, tblGrid, rows of cells);
+    /// tables with other children (row-level content controls, …) stay read-only.
+    pub editable: bool,
+}
+
+impl Table {
+    pub fn is_modified(&self) -> bool {
+        self.source.is_none()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -629,9 +659,10 @@ impl Document {
     }
 
     pub fn is_modified(&self) -> bool {
-        self.body
-            .iter()
-            .any(|b| matches!(b, Block::Para(p) if p.is_modified()))
+        self.body.iter().any(|b| {
+            matches!(b, Block::Para(p) if p.is_modified())
+                || matches!(b, Block::Table(t) if t.is_modified())
+        })
     }
 
     /// Total character count of body text (for the status bar).

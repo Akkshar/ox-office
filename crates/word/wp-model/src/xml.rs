@@ -1,6 +1,6 @@
 //! Serialisation of blocks back to WordprocessingML.
 
-use crate::{Block, Child, Paragraph};
+use crate::{Block, Child, Paragraph, Table};
 
 /// Escapes text content for XML (`&`, `<`, `>`).
 pub fn escape_text(s: &str, out: &mut Vec<u8>) {
@@ -17,9 +17,63 @@ pub fn escape_text(s: &str, out: &mut Vec<u8>) {
 pub(crate) fn write_block(b: &Block, w: &str, out: &mut Vec<u8>) {
     match b {
         Block::Para(p) => write_paragraph(p, w, out),
-        Block::Table(t) => out.extend_from_slice(&t.source),
+        Block::Table(t) => write_table(t, w, out),
         Block::Group { source, .. } | Block::Raw(source) => out.extend_from_slice(source),
     }
+}
+
+/// Writes a start tag, turning a self-closing `<x …/>` into `<x …>`.
+fn open_tag(tag: &[u8], out: &mut Vec<u8>) {
+    if tag.ends_with(b"/>") {
+        out.extend_from_slice(&tag[..tag.len() - 2]);
+        out.push(b'>');
+    } else {
+        out.extend_from_slice(tag);
+    }
+}
+
+pub(crate) fn write_table(t: &Table, w: &str, out: &mut Vec<u8>) {
+    if let Some(src) = &t.source {
+        out.extend_from_slice(src);
+        return;
+    }
+    open_tag(&t.open_tag, out);
+    if let Some(pr) = &t.tblpr_raw {
+        out.extend_from_slice(pr);
+    }
+    match &t.grid_raw {
+        Some(g) => out.extend_from_slice(g),
+        None => {
+            out.extend_from_slice(format!("<{w}:tblGrid>").as_bytes());
+            for col in &t.grid {
+                let tw = (col * 20.0).round() as i64;
+                out.extend_from_slice(format!("<{w}:gridCol {w}:w=\"{tw}\"/>").as_bytes());
+            }
+            out.extend_from_slice(format!("</{w}:tblGrid>").as_bytes());
+        }
+    }
+    for row in &t.rows {
+        open_tag(&row.open_tag, out);
+        for p in &row.pre {
+            out.extend_from_slice(p);
+        }
+        for cell in &row.cells {
+            open_tag(&cell.open_tag, out);
+            if let Some(pr) = &cell.tcpr_raw {
+                out.extend_from_slice(pr);
+            }
+            for b in &cell.blocks {
+                write_block(b, w, out);
+            }
+            // A cell must end with a paragraph.
+            if !matches!(cell.blocks.last(), Some(Block::Para(_))) {
+                out.extend_from_slice(format!("<{w}:p/>").as_bytes());
+            }
+            out.extend_from_slice(format!("</{w}:tc>").as_bytes());
+        }
+        out.extend_from_slice(format!("</{w}:tr>").as_bytes());
+    }
+    out.extend_from_slice(format!("</{w}:tbl>").as_bytes());
 }
 
 fn write_paragraph(p: &Paragraph, w: &str, out: &mut Vec<u8>) {
