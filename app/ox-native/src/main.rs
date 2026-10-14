@@ -12,6 +12,7 @@ mod comments_ui;
 mod cpu;
 mod images;
 mod prompt;
+mod spell;
 mod toolbar;
 mod ui_text;
 
@@ -175,6 +176,13 @@ struct App {
     pane_w: f32,
     /// Balloons drawn last frame: (x, y, w, h, comment id), for clicks.
     balloon_hits: Vec<(f32, f32, f32, f32, i64)>,
+    /// Spell checker (created on first use) and whether checking as you type is on.
+    speller: Option<spell::Speller>,
+    speller_tried: bool,
+    spell_on: bool,
+    /// The misspelled word a context menu was opened on, and its suggestions.
+    spell_target: Option<(Pos, Pos, String)>,
+    spell_suggestions: Vec<String>,
     clipboard: Option<arboard::Clipboard>,
     first_frame_done: bool,
 }
@@ -220,6 +228,11 @@ impl App {
             show_comments: true,
             pane_w: 0.0,
             balloon_hits: Vec::new(),
+            speller: None,
+            speller_tried: false,
+            spell_on: true,
+            spell_target: None,
+            spell_suggestions: Vec::new(),
             clipboard: arboard::Clipboard::new().ok(),
             first_frame_done: false,
         };
@@ -798,6 +811,167 @@ impl App {
         self.run_edit(RunEdit::Size(next));
     }
 
+    // ------------------------------------------------------------ spelling
+
+    fn speller(&mut self) -> Option<&mut spell::Speller> {
+        if !self.speller_tried {
+            self.speller_tried = true;
+            self.speller = spell::Speller::new("en-US");
+        }
+        self.speller.as_mut()
+    }
+
+    /// Misspelled ranges in the paragraph at `p`.
+    fn misspellings(&mut self, p: Pos) -> Vec<std::ops::Range<usize>> {
+        let Some(text) = wp_edit::para(&self.file.doc, p).map(|x| x.text.clone()) else {
+            return Vec::new();
+        };
+        self.speller().map_or_else(Vec::new, |s| s.check(&text))
+    }
+
+    /// Editable paragraphs with lines on `page`.
+    fn page_paragraphs(&self, page: usize) -> Vec<Pos> {
+        let mut out: Vec<Pos> = Vec::new();
+        let Some(pg) = self.engine.pages().get(page) else {
+            return out;
+        };
+        for it in &pg.items {
+            if let wp_layout::PageItem::Line { block, nested, .. } = it {
+                let cell = match nested.as_deref() {
+                    None => None,
+                    Some([r, c, p]) => Some(CellRef {
+                        row: *r as usize,
+                        col: *c as usize,
+                        para: *p as usize,
+                    }),
+                    Some(_) => continue,
+                };
+                let pos = Pos {
+                    block: *block as usize,
+                    cell,
+                    offset: 0,
+                };
+                if out.last() != Some(&pos) && !out.contains(&pos) {
+                    out.push(pos);
+                }
+            }
+        }
+        out
+    }
+
+    /// Right-click: spelling suggestions for a misspelled word, plus editing commands.
+    fn context_menu(&mut self) {
+        let (x, y) = (self.cursor.x as f32, self.cursor.y as f32);
+        if y < self.top() || y > self.top() + self.view_size().1 {
+            return;
+        }
+        let Some((page, px, py)) = self.screen_to_page(x, y) else {
+            return;
+        };
+        let Some(pos) = self.engine.hit(&self.file.doc, page, px, py).map(to_pos) else {
+            return;
+        };
+        let (a, b) = self.editor.sel.ordered();
+        if !(a <= pos && pos <= b) {
+            self.editor.clear_pending();
+            self.editor.sel = Selection::caret(pos);
+        }
+        self.redraw();
+        let menu = Submenu::new("", true);
+        let item = |id: &str, text: &str| MenuItem::with_id(id, text, true, None);
+        self.spell_target = None;
+        self.spell_suggestions.clear();
+        if self.spell_on {
+            let hit = self
+                .misspellings(pos)
+                .into_iter()
+                .find(|r| r.start <= pos.offset && pos.offset <= r.end);
+            if let Some(r) = hit
+                && let Some(text) = wp_edit::para(&self.file.doc, pos).map(|p| p.text.clone())
+            {
+                let word = text[r.clone()].to_owned();
+                let sugg = self
+                    .speller()
+                    .map_or_else(Vec::new, |s| s.suggest(&word, 6));
+                if sugg.is_empty() {
+                    let _ = menu.append(&MenuItem::with_id(
+                        "spell_none",
+                        "(No suggestions)",
+                        false,
+                        None,
+                    ));
+                }
+                for (i, s) in sugg.iter().enumerate() {
+                    let _ = menu.append(&item(&format!("spell_fix:{i}"), s));
+                }
+                let _ = menu.append_items(&[
+                    &PredefinedMenuItem::separator(),
+                    &item("spell_ignore", "&Ignore All"),
+                    &item("spell_add", "&Add to Dictionary"),
+                    &PredefinedMenuItem::separator(),
+                ]);
+                self.spell_target = Some((pos.at(r.start), pos.at(r.end), word));
+                self.spell_suggestions = sugg;
+            }
+        }
+        let _ = menu.append_items(&[
+            &item("cut", "Cu&t"),
+            &item("copy", "&Copy"),
+            &item("paste", "&Paste"),
+            &PredefinedMenuItem::separator(),
+            &item("comment", "New Co&mment\u{2026}"),
+            &item("hyperlink", "&Link\u{2026}"),
+        ]);
+        if self.link_at_caret().is_some() {
+            let _ = menu.append(&item("remove_link", "&Remove Link"));
+        }
+        if self.comment_at_caret().is_some() {
+            let _ = menu.append(&item("delete_comment", "&Delete Comment"));
+        }
+        #[cfg(windows)]
+        if let Some(window) = &self.window {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(h) = window.window_handle()
+                && let RawWindowHandle::Win32(h) = h.as_raw()
+            {
+                let at = muda::dpi::PhysicalPosition::new(x as f64, y as f64);
+                // SAFETY: the HWND is our live window; the menu runs modally and returns.
+                unsafe {
+                    menu.show_context_menu_for_hwnd(h.hwnd.get(), Some(at.into()));
+                }
+            }
+        }
+    }
+
+    fn spell_command(&mut self, id: &str) {
+        let Some((a, b, word)) = self.spell_target.take() else {
+            return;
+        };
+        if let Some(i) = id
+            .strip_prefix("spell_fix:")
+            .and_then(|i| i.parse::<usize>().ok())
+        {
+            let Some(fix) = self.spell_suggestions.get(i).cloned() else {
+                return;
+            };
+            self.editor.sel = Selection {
+                anchor: a,
+                focus: b,
+            };
+            let c = self.editor.insert(&mut self.file.doc, &fix);
+            self.apply(c);
+        } else if id == "spell_ignore" {
+            if let Some(s) = self.speller() {
+                s.ignore(&word);
+            }
+        } else if id == "spell_add"
+            && let Some(s) = self.speller()
+        {
+            s.add(&word);
+        }
+        self.page_cache.clear();
+    }
+
     /// Shows a dropdown under a toolbar button.
     fn popup(&self, tool: Tool) {
         let menu = Submenu::new("", true);
@@ -1032,6 +1206,15 @@ impl App {
                 "hyperlink" => self.open_prompt(prompt::Kind::Hyperlink),
                 "remove_link" => self.set_hyperlink(""),
                 "delete_comment" => self.delete_comment(),
+                "toggle_spell" => {
+                    self.spell_on = !self.spell_on;
+                    self.flash(if self.spell_on {
+                        "Checking spelling as you type"
+                    } else {
+                        "Spell check off"
+                    });
+                }
+                s if s.starts_with("spell_") => self.spell_command(s),
                 "track_changes" => self.toggle_tracking(),
                 "show_markup" => self.toggle_markup(),
                 "accept_all" => self.resolve_all(true),
@@ -1950,6 +2133,36 @@ impl App {
                 }
             }
         }
+        // Misspelled words on the visible pages (not the word being typed).
+        let mut squiggles = Vec::new();
+        if self.spell_on {
+            let caret = self.editor.sel.is_empty().then_some(self.editor.sel.focus);
+            let pages: Vec<usize> = visible.iter().map(|v| v.0).collect();
+            for page in pages {
+                for p in self.page_paragraphs(page) {
+                    for r in self.misspellings(p) {
+                        if caret.is_some_and(|c| c.same_para(&p) && c.offset == r.end) {
+                            continue;
+                        }
+                        for (pg, x, y, w, h) in self.engine.selection_rects(
+                            &self.file.doc,
+                            to_doc(p.at(r.start)),
+                            to_doc(p.at(r.end)),
+                        ) {
+                            if pg == page
+                                && let Some((l, t)) = geo(pg)
+                            {
+                                squiggles.push((
+                                    l + x * ppt,
+                                    t + (y + h) * ppt - 3.0 * scale,
+                                    w * ppt,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let balloons = self.layout_balloons(view_w, top_px, view_h);
         self.balloon_hits = balloons
             .iter()
@@ -2028,6 +2241,18 @@ impl App {
                     &balloons,
                     scale,
                 );
+            }
+            // Red wavy underline.
+            let step = (2.0 * scale).max(2.0);
+            for (x, y, w) in &squiggles {
+                let mut sx = *x;
+                let mut up = false;
+                while sx < x + w {
+                    let dy = if up { 0.0 } else { 1.5 * scale };
+                    canvas.fill_rect(sx, y + dy, step.min(x + w - sx), scale.max(1.0), 0xe81123);
+                    sx += step;
+                    up = !up;
+                }
             }
             for (x, y, w, h) in &match_rects {
                 canvas.blend_rect(*x, *y, *w, *h, 0xffd400, 110);
@@ -2221,6 +2446,8 @@ fn build_menu() -> Menu {
         &item("delete_comment", "&Delete Comment", None),
         &item("toggle_comments", "&Show Comments", None),
         &sep(),
+        &item("toggle_spell", "Check S&pelling as You Type", None),
+        &sep(),
         &item("track_changes", "&Track Changes", Some("CmdOrCtrl+Shift+T")),
         &item("show_markup", "Show &Markup", None),
         &item("accept_all", "&Accept All Changes", None),
@@ -2381,6 +2608,11 @@ impl ApplicationHandler<UserEvent> for App {
                 ElementState::Pressed => self.click(event_loop),
                 ElementState::Released => self.dragging = false,
             },
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } => self.context_menu(),
             WindowEvent::MouseWheel { delta, .. } => {
                 let dy = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y * 3.0 * 18.0 * self.scale(),

@@ -128,7 +128,10 @@ fn main() {
     accepted.save_as(out.join("track-accepted.docx")).unwrap();
 
     // Word's own revisions (torture.docx): accept all, reject all.
-    for (accept, name) in [(true, "track-word-accepted.docx"), (false, "track-word-rejected.docx")] {
+    for (accept, name) in [
+        (true, "track-word-accepted.docx"),
+        (false, "track-word-rejected.docx"),
+    ] {
         if let Ok(mut f) = wp_docx::open(existing.with_file_name("torture.docx")) {
             Editor::new().resolve_all(&mut f.doc, accept).unwrap();
             f.save_as(out.join(name)).unwrap();
