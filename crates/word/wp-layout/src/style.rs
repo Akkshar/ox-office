@@ -139,7 +139,7 @@ pub struct Counters {
     counts: HashMap<(u32, Option<u32>), [Option<u32>; 9]>,
 }
 
-fn roman(mut n: u32) -> String {
+pub(crate) fn roman(mut n: u32) -> String {
     const T: &[(u32, &str)] = &[
         (1000, "m"),
         (900, "cm"),

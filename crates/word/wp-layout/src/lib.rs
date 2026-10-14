@@ -8,14 +8,17 @@
 //!
 //! Edits call [`Engine::splice`], which re-plans only the changed body blocks (plus paragraphs
 //! whose list label changed) and repaginates.
+//!
+//! Headers, footers and notes are "stories": laid out once on their own and placed on pages by
+//! pagination; headers and footers with page-number fields are re-laid out per page when drawn.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ox_fonts::FontDb;
 use ox_text::ShaperCache;
 use rayon::prelude::*;
-use wp_model::{Block, Document, Paragraph};
+use wp_model::{Block, Child, Document, ObjectKind, Paragraph};
 
 mod display;
 pub mod lines;
@@ -24,15 +27,16 @@ pub mod plan;
 pub mod style;
 
 pub use display::{Caret, DocPos};
-pub use page::{Page, PageItem};
+pub use page::{Page, PageItem, StoryKey};
 
 use page::{
-    BlockLay, CellLay, ParaLay, RowLay, TableLay, block_sections, measure_tables, table_geometry,
+    BlockLay, CellLay, ParaLay, RowLay, StoryInfo, TableLay, block_sections, measure_tables,
+    table_geometry,
 };
-use plan::{Container, PGlyph, plan_paragraph};
+use plan::{Container, Fields, PGlyph, plan_paragraph};
 use style::{Counters, Label, numbering_of};
 
-type ParaKey = (u32, Option<Box<[u32]>>);
+pub(crate) type ParaKey = (u32, Option<Box<[u32]>>);
 
 pub struct Engine {
     pub fonts: FontDb,
@@ -42,6 +46,100 @@ pub struct Engine {
     line_order: Vec<(u32, u32)>,
     block_lines: Vec<(u32, u32)>,
     shapes: HashMap<ParaKey, Arc<Vec<PGlyph>>>,
+    /// Note numbers (and, while laying out a story, its page and own number).
+    fields: Fields,
+    /// Notes in reference order: (endnote, id).
+    note_order: Vec<(bool, i64)>,
+    stories: Vec<StoryLay>,
+    story_info: StoryInfo,
+}
+
+/// A header, footer or note laid out on its own.
+pub(crate) struct StoryLay {
+    pub key: StoryKey,
+    pub blocks: Vec<BlockLay>,
+    /// Lines and rectangles from y = 0 (block indexes refer to the story's blocks).
+    pub items: Vec<PageItem>,
+    pub height: f32,
+    pub width: f32,
+    /// Contains PAGE / NUMPAGES fields, so it's laid out again for each page.
+    pub page_fields: bool,
+    pub this_note: Option<String>,
+}
+
+/// The blocks of a story.
+pub(crate) fn story_blocks<'d>(doc: &'d Document, key: &StoryKey) -> &'d [Block] {
+    let blocks = match key {
+        StoryKey::HeaderFooter(id) => doc.headers_footers.get(id),
+        StoryKey::Footnote(id) => doc.footnotes.get(id),
+        StoryKey::Endnote(id) => doc.endnotes.get(id),
+    };
+    blocks.map_or(&[], Vec::as_slice)
+}
+
+/// Every paragraph in `blocks`, in reading order.
+fn for_each_para<'a>(blocks: &'a [Block], f: &mut impl FnMut(&'a Paragraph)) {
+    for b in blocks {
+        match b {
+            Block::Para(p) => f(p),
+            Block::Table(t) => {
+                for c in t.rows.iter().flat_map(|r| &r.cells) {
+                    for_each_para(&c.blocks, f);
+                }
+            }
+            Block::Group { blocks, .. } => for_each_para(blocks, f),
+            Block::Raw(_) => {}
+        }
+    }
+}
+
+/// Display number of each note, by (endnote, id).
+type NoteNumbers = HashMap<(bool, i64), String>;
+
+/// Footnotes and endnotes in reference order, and their display numbers (footnotes 1, 2, 3;
+/// endnotes i, ii, iii as in Word's defaults).
+fn number_notes(doc: &Document) -> (Vec<(bool, i64)>, NoteNumbers) {
+    let mut order = Vec::new();
+    let mut numbers = HashMap::new();
+    let mut counts = [0u32; 2];
+    for_each_para(&doc.body, &mut |p| {
+        for c in &p.children {
+            if let Child::Object {
+                kind: ObjectKind::NoteRef { id, endnote, .. },
+                ..
+            } = c
+                && *id >= 0
+                && !numbers.contains_key(&(*endnote, *id))
+            {
+                let n = &mut counts[usize::from(*endnote)];
+                *n += 1;
+                let label = if *endnote {
+                    style::roman(*n)
+                } else {
+                    n.to_string()
+                };
+                numbers.insert((*endnote, *id), label);
+                order.push((*endnote, *id));
+            }
+        }
+    });
+    (order, numbers)
+}
+
+fn has_page_fields(blocks: &[Block]) -> bool {
+    let mut found = false;
+    for_each_para(blocks, &mut |p| {
+        found |= p.children.iter().any(|c| {
+            matches!(
+                c,
+                Child::Object {
+                    kind: ObjectKind::PageField { .. },
+                    ..
+                }
+            )
+        });
+    });
+    found
 }
 
 impl Default for Engine {
@@ -50,8 +148,8 @@ impl Default for Engine {
     }
 }
 
-/// List labels for every paragraph, in reading order.
-fn compute_labels(doc: &Document) -> Vec<Option<Label>> {
+/// List labels for every paragraph of `blocks`, in reading order.
+fn compute_labels(doc: &Document, blocks: &[Block]) -> Vec<Option<Label>> {
     fn walk(
         doc: &Document,
         blocks: &[Block],
@@ -80,7 +178,7 @@ fn compute_labels(doc: &Document) -> Vec<Option<Label>> {
         }
     }
     let mut out = Vec::new();
-    walk(doc, &doc.body, None, &mut Counters::default(), &mut out);
+    walk(doc, blocks, None, &mut Counters::default(), &mut out);
     out
 }
 
@@ -94,6 +192,10 @@ impl Engine {
             line_order: Vec::new(),
             block_lines: Vec::new(),
             shapes: HashMap::new(),
+            fields: Fields::default(),
+            note_order: Vec::new(),
+            stories: Vec::new(),
+            story_info: StoryInfo::default(),
         }
     }
 
@@ -107,8 +209,10 @@ impl Engine {
 
     /// Lays out the whole document.
     pub fn layout(&mut self, doc: &Document) {
+        (self.note_order, self.fields.notes) = number_notes(doc);
+        self.build_stories(doc);
         let sections = block_sections(doc);
-        let mut labels = compute_labels(doc).into_iter();
+        let mut labels = compute_labels(doc, &doc.body).into_iter();
         let mut blocks = Vec::with_capacity(doc.body.len());
         for (b, (_, s)) in doc.body.iter().zip(&sections) {
             blocks.push(self.plan_block(doc, b, s.content_width(), None, &mut labels));
@@ -120,8 +224,15 @@ impl Engine {
     /// Updates layout after body blocks `start..start + old_len` were replaced by
     /// `start..start + new_len` in `doc`.
     pub fn splice(&mut self, doc: &Document, start: usize, old_len: usize, new_len: usize) {
+        // Notes renumbered (one was deleted): numbers appear throughout, so redo everything.
+        let (order, numbers) = number_notes(doc);
+        if numbers != self.fields.notes {
+            self.layout(doc);
+            return;
+        }
+        self.note_order = order;
         let sections = block_sections(doc);
-        let mut labels = compute_labels(doc).into_iter();
+        let mut labels = compute_labels(doc, &doc.body).into_iter();
         let mut old: Vec<Option<BlockLay>> = std::mem::take(&mut self.blocks)
             .into_iter()
             .map(Some)
@@ -159,7 +270,7 @@ impl Engine {
         });
         drop(work);
         measure_tables(&mut self.blocks);
-        let pg = page::paginate(doc, &self.blocks);
+        let pg = page::paginate(doc, &self.blocks, &self.story_info);
         self.pages = pg.pages;
         self.line_order = pg.line_order;
         self.block_lines = pg.block_lines;
@@ -177,6 +288,7 @@ impl Engine {
         let ctx = Container {
             width,
             table_style: table_style.as_deref(),
+            fields: &self.fields,
         };
         let plan = plan_paragraph(
             doc,
@@ -186,6 +298,19 @@ impl Engine {
             label.clone(),
             ctx,
         );
+        let mut notes = Vec::new();
+        let mut at = 0u32;
+        for c in &p.children {
+            if let Child::Object {
+                kind: ObjectKind::NoteRef { id, endnote, .. },
+                ..
+            } = c
+                && *id >= 0
+            {
+                notes.push((at, *endnote, *id));
+            }
+            at += c.text_len();
+        }
         ParaLay {
             plan,
             layout: Default::default(),
@@ -193,6 +318,91 @@ impl Engine {
             table_style,
             label,
             dirty: true,
+            notes,
+        }
+    }
+
+    /// Lays out every header, footer and note the document uses.
+    fn build_stories(&mut self, doc: &Document) {
+        self.stories.clear();
+        let mut sections: Vec<_> = block_sections(doc).into_iter().map(|s| s.1).collect();
+        sections.push(doc.final_section.clone());
+        let mut keys: Vec<(StoryKey, f32, Option<String>)> = Vec::new();
+        let mut seen = HashSet::new();
+        for s in &sections {
+            for id in s.hf.headers.iter().chain(&s.hf.footers).flatten() {
+                if doc.headers_footers.contains_key(id) && seen.insert(id.clone()) {
+                    keys.push((StoryKey::HeaderFooter(id.clone()), s.content_width(), None));
+                }
+            }
+        }
+        let note_width = sections[0].content_width();
+        for (endnote, id) in &self.note_order {
+            let key = if *endnote {
+                StoryKey::Endnote(*id)
+            } else {
+                StoryKey::Footnote(*id)
+            };
+            if !story_blocks(doc, &key).is_empty() {
+                let label = self.fields.notes.get(&(*endnote, *id)).cloned();
+                keys.push((key, note_width, label));
+            }
+        }
+        let mut info = StoryInfo {
+            even_odd: doc.settings.even_and_odd_headers,
+            endnotes: self
+                .note_order
+                .iter()
+                .filter(|n| n.0)
+                .map(|n| n.1)
+                .collect(),
+            ..Default::default()
+        };
+        for (key, width, note) in keys {
+            let st = self.lay_story(doc, key.clone(), width, note, None);
+            info.index
+                .insert(key, (self.stories.len() as u32, st.height));
+            self.stories.push(st);
+        }
+        self.story_info = info;
+    }
+
+    /// Lays out one story; `page` gives page-number fields their values.
+    pub(crate) fn lay_story(
+        &mut self,
+        doc: &Document,
+        key: StoryKey,
+        width: f32,
+        this_note: Option<String>,
+        page: Option<(u32, u32)>,
+    ) -> StoryLay {
+        let blocks = story_blocks(doc, &key);
+        let saved = (
+            std::mem::replace(&mut self.fields.this_note, this_note.clone()),
+            std::mem::replace(&mut self.fields.page, page),
+        );
+        let mut labels = compute_labels(doc, blocks).into_iter();
+        let mut lays: Vec<BlockLay> = blocks
+            .iter()
+            .map(|b| self.plan_block(doc, b, width, None, &mut labels))
+            .collect();
+        (self.fields.this_note, self.fields.page) = saved;
+        let mut work: Vec<(&mut ParaLay, &Paragraph)> = Vec::new();
+        collect_dirty(&mut lays, blocks, &mut work);
+        for (lay, p) in work {
+            let glyphs = plan::shape(&lay.plan, &p.text, &self.shapers, &self.fonts);
+            lay.layout = lines::break_lines(&lay.plan, &glyphs, p.text.len(), &self.fonts);
+        }
+        measure_tables(&mut lays);
+        let (items, height) = page::place_story(&lays);
+        StoryLay {
+            key,
+            blocks: lays,
+            items,
+            height,
+            width,
+            page_fields: has_page_fields(blocks),
+            this_note,
         }
     }
 
@@ -337,7 +547,16 @@ fn collect_dirty<'a>(
 
 /// The paragraph at a page item's location.
 pub fn para_at<'a>(doc: &'a Document, block: u32, nested: Option<&[u32]>) -> Option<&'a Paragraph> {
-    let mut b = doc.body.get(block as usize)?;
+    para_in(&doc.body, block, nested)
+}
+
+/// The paragraph at a location in `blocks`.
+pub(crate) fn para_in<'a>(
+    blocks: &'a [Block],
+    block: u32,
+    nested: Option<&[u32]>,
+) -> Option<&'a Paragraph> {
+    let mut b = blocks.get(block as usize)?;
     let mut path = nested.unwrap_or(&[]);
     loop {
         match b {

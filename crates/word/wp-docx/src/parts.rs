@@ -12,7 +12,31 @@ use crate::body::visible_borders;
 use crate::props::{parse_ppr, parse_rpr, twips};
 use crate::tree::{self, Node, Ns, NsMap};
 
+/// Blocks of a header or footer part.
+pub fn parse_story(xml: &[u8]) -> Result<Vec<wp_model::Block>> {
+    let x = &xml[root_start(xml)..];
+    let r = tree::parse(x, &NsMap::new())?;
+    Ok(crate::body::blocks_from(&r, x))
+}
+
+/// Notes of a footnotes or endnotes part by id (separators excluded).
+pub fn parse_notes(xml: &[u8]) -> Result<HashMap<i64, Vec<wp_model::Block>>> {
+    let x = &xml[root_start(xml)..];
+    let r = tree::parse(x, &NsMap::new())?;
+    Ok(r.children
+        .iter()
+        .filter(|n| n.is(Ns::W, "footnote") || n.is(Ns::W, "endnote"))
+        .filter(|n| matches!(n.attr("type"), None | Some("normal")))
+        .filter_map(|n| Some((n.attr("id")?.parse().ok()?, crate::body::blocks_from(n, x))))
+        .collect())
+}
+
 fn root(xml: &[u8]) -> Result<Node> {
+    tree::parse(&xml[root_start(xml)..], &NsMap::new())
+}
+
+/// Offset of the root element, skipping the XML declaration, comments and a BOM.
+fn root_start(xml: &[u8]) -> usize {
     // Skip the XML declaration / BOM: parse from the first element.
     let start = xml.iter().position(|&b| b == b'<').unwrap_or(0);
     let mut at = start;
@@ -23,7 +47,7 @@ fn root(xml: &[u8]) -> Result<Node> {
             .map_or(xml.len(), |i| at + i + 1);
         at = close + xml[close..].iter().position(|&b| b == b'<').unwrap_or(0);
     }
-    tree::parse(&xml[at..], &NsMap::new())
+    at
 }
 
 pub fn parse_styles(xml: &[u8]) -> Result<StyleSheet> {
@@ -192,5 +216,6 @@ pub fn parse_settings(xml: &[u8]) -> Result<Settings> {
     {
         s.default_tab_pt = t;
     }
+    s.even_and_odd_headers = crate::props::toggle(&r, "evenAndOddHeaders").unwrap_or(false);
     Ok(s)
 }

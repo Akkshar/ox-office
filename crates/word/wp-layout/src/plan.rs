@@ -5,9 +5,11 @@
 //! positioned glyphs. Shaped glyphs are not kept for the whole document: layout keeps only line
 //! skeletons, and rendering re-shapes visible paragraphs on demand.
 
+use std::collections::HashMap;
+
 use ox_fonts::{FaceId, FontDb};
 use ox_text::{ShapedGlyph, ShaperCache};
-use wp_model::{Align, Child, Document, ObjectKind, ParaProps, Paragraph, TabStop};
+use wp_model::{Align, Child, Document, ObjectKind, ParaProps, Paragraph, TabStop, VertAlign};
 
 use crate::style::{Label, TextStyle, para_props, para_run_base, run_props, text_style};
 
@@ -25,6 +27,9 @@ pub enum SegKind {
         h: f32,
         image: Option<String>,
     },
+    /// An object drawn as text (a note number or page number); its glyphs all map to the
+    /// object's position.
+    Alt(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -72,11 +77,23 @@ impl ParaPlan {
     }
 }
 
+/// Values for objects drawn as text.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Fields {
+    /// Display number of each note, by (endnote, id).
+    pub notes: HashMap<(bool, i64), String>,
+    /// The number of the note being laid out (for the mark at its start).
+    pub this_note: Option<String>,
+    /// (page number, total pages) when laying out a header or footer for a page.
+    pub page: Option<(u32, u32)>,
+}
+
 /// Context a paragraph sits in.
 #[derive(Clone, Copy)]
 pub struct Container<'a> {
     pub width: f32,
     pub table_style: Option<&'a str>,
+    pub fields: &'a Fields,
 }
 
 pub fn plan_paragraph(
@@ -156,6 +173,37 @@ pub fn plan_paragraph(
                     );
                 }
             }
+            Child::Object {
+                kind: ObjectKind::NoteRef { id, endnote, props },
+                ..
+            } => {
+                let text = if *id < 0 {
+                    ctx.fields.this_note.clone()
+                } else {
+                    ctx.fields.notes.get(&(*endnote, *id)).cloned()
+                };
+                let mut r = run_props(doc, &base, props);
+                if r.vert_align.is_none() {
+                    r.vert_align = Some(VertAlign::Superscript);
+                }
+                push_alt(&mut plan, fonts, text.unwrap_or_default(), at, len, &r, doc);
+            }
+            Child::Object {
+                kind:
+                    ObjectKind::PageField {
+                        total,
+                        cached,
+                        props,
+                    },
+                ..
+            } => {
+                let text = match ctx.fields.page {
+                    Some((page, pages)) => (if *total { pages } else { page }).to_string(),
+                    None => cached.clone(),
+                };
+                let r = run_props(doc, &base, props);
+                push_alt(&mut plan, fonts, text, at, len, &r, doc);
+            }
             Child::Object { kind, .. } => {
                 let (w, h, image) = match kind {
                     ObjectKind::Image {
@@ -167,10 +215,10 @@ pub fn plan_paragraph(
                         width_pt,
                         height_pt,
                     } => (*width_pt, *height_pt, None),
-                    // Note references and tracked deletions are drawn as text (see below).
-                    ObjectKind::NoteRef { .. } | ObjectKind::Deleted(_) | ObjectKind::Hidden => {
-                        (0.0, 0.0, None)
-                    }
+                    ObjectKind::NoteRef { .. }
+                    | ObjectKind::PageField { .. }
+                    | ObjectKind::Deleted(_)
+                    | ObjectKind::Hidden => (0.0, 0.0, None),
                 };
                 if len > 0 {
                     // Keep pictures within the line width.
@@ -199,6 +247,31 @@ pub fn plan_paragraph(
         shapers.ensure(fonts, s.face);
     }
     plan
+}
+
+/// A segment drawing `text` in place of the object at `at`.
+fn push_alt(
+    plan: &mut ParaPlan,
+    fonts: &mut FontDb,
+    text: String,
+    at: usize,
+    len: usize,
+    r: &wp_model::RunProps,
+    doc: &Document,
+) {
+    if len == 0 {
+        return;
+    }
+    let style = text_style(doc, fonts, r);
+    let si = plan.style_index(style.clone());
+    plan.segs.push(Seg {
+        start: at as u32,
+        end: (at + len) as u32,
+        label: false,
+        style: si,
+        face: style.face,
+        kind: SegKind::Alt(text),
+    });
 }
 
 /// Splits text into segments at control characters and wherever the font must change for
@@ -321,6 +394,25 @@ pub fn shape(plan: &ParaPlan, text: &str, shapers: &ShaperCache, fonts: &FontDb)
             SegKind::LineBreak => out.push(simple(GKind::LineBreak, 0.0)),
             SegKind::PageBreak => out.push(simple(GKind::PageBreak, 0.0)),
             SegKind::Object { w, .. } => out.push(simple(GKind::Object(si as u32), *w)),
+            SegKind::Alt(s) => {
+                buf.clear();
+                shapers.get(seg.face).session().shape(s, &mut buf);
+                let upem = f32::from(fonts.face(seg.face).metrics.units_per_em);
+                let scale = style.size / upem;
+                for g in &buf {
+                    let ch = s[g.cluster as usize..].chars().next().unwrap_or('0');
+                    out.push(PGlyph {
+                        id: g.id,
+                        face: seg.face,
+                        style: seg.style,
+                        cluster: seg.start,
+                        adv: g.advance as f32 * scale,
+                        dx: g.x_offset as f32 * scale,
+                        dy: -(g.y_offset as f32) * scale,
+                        kind: if ch == ' ' { GKind::Space } else { GKind::Text },
+                    });
+                }
+            }
             SegKind::Text => {
                 let src = if seg.label { &plan.label } else { text };
                 let s = &src[seg.start as usize..seg.end as usize];

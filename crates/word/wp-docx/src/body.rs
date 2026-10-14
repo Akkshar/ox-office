@@ -125,7 +125,7 @@ pub fn block_from_node(n: &Node, src: &[u8]) -> Block {
     }
 }
 
-fn blocks_from(n: &Node, src: &[u8]) -> Vec<Block> {
+pub(crate) fn blocks_from(n: &Node, src: &[u8]) -> Vec<Block> {
     n.children
         .iter()
         .filter(|c| c.ns == Ns::W && matches!(c.local.as_str(), "p" | "tbl" | "sdt" | "customXml"))
@@ -167,6 +167,7 @@ pub fn paragraph_from_node(n: &Node, src: &[u8]) -> Paragraph {
         src,
         &mut text,
         &mut children,
+        &mut Vec::new(),
     );
     p.text = text;
     p.children = children;
@@ -174,15 +175,52 @@ pub fn paragraph_from_node(n: &Node, src: &[u8]) -> Paragraph {
     p
 }
 
+/// A field being read: its instruction so far, and whether its result has started.
+struct Field {
+    instr: String,
+    result: bool,
+    /// The result run has been turned into a [`ObjectKind::PageField`].
+    emitted: bool,
+}
+
+impl Field {
+    /// `Some(total)` for PAGE / NUMPAGES fields.
+    fn page_kind(&self) -> Option<bool> {
+        let word = self.instr.split_whitespace().next()?.to_ascii_uppercase();
+        match word.as_str() {
+            "PAGE" => Some(false),
+            "NUMPAGES" | "SECTIONPAGES" => Some(true),
+            _ => None,
+        }
+    }
+}
+
 fn walk<'a>(
     nodes: impl Iterator<Item = &'a Node>,
     src: &[u8],
     text: &mut String,
     out: &mut Vec<Child>,
+    fields: &mut Vec<Field>,
 ) {
     for c in nodes {
         if c.is(Ns::W, "r") {
-            run_from_node(c, src, text, out);
+            run_from_node(c, src, text, out, fields);
+        } else if c.is(Ns::W, "fldSimple") && c.tag_end != c.end {
+            out.push(Child::Marker {
+                raw: raw(&src[c.start..c.tag_end]),
+                kind: MarkerKind::Open,
+            });
+            fields.push(Field {
+                instr: c.attr("instr").unwrap_or("").to_owned(),
+                result: true,
+                emitted: false,
+            });
+            walk(c.children.iter(), src, text, out, fields);
+            fields.pop();
+            out.push(Child::Marker {
+                raw: raw(&end_tag(&src[c.start..c.tag_end])),
+                kind: MarkerKind::Close,
+            });
         } else if c.ns == Ns::W && CONTAINERS.contains(&c.local.as_str()) {
             if c.tag_end == c.end {
                 out.push(Child::Marker {
@@ -196,7 +234,7 @@ fn walk<'a>(
                 raw: raw(open),
                 kind: MarkerKind::Open,
             });
-            walk(c.children.iter(), src, text, out);
+            walk(c.children.iter(), src, text, out, fields);
             out.push(Child::Marker {
                 raw: raw(&end_tag(open)),
                 kind: MarkerKind::Close,
@@ -255,13 +293,65 @@ fn symbol_char(code: &str) -> char {
     char::from_u32(v).unwrap_or('\u{2022}')
 }
 
-fn run_from_node(r: &Node, src: &[u8], text: &mut String, out: &mut Vec<Child>) {
+fn run_from_node(
+    r: &Node,
+    src: &[u8],
+    text: &mut String,
+    out: &mut Vec<Child>,
+    fields: &mut Vec<Field>,
+) {
     let mut s = String::new();
     let mut object: Option<ObjectKind> = None;
     let mut hidden = false;
+    let props = || Arc::new(r.w("rPr").map(parse_rpr).unwrap_or_default());
     for c in &r.children {
         match (c.ns, c.local.as_str()) {
             (Ns::W, "rPr" | "lastRenderedPageBreak") => {}
+            (Ns::W, "fldChar") => {
+                hidden = true;
+                match c.attr("fldCharType") {
+                    Some("begin") => fields.push(Field {
+                        instr: String::new(),
+                        result: false,
+                        emitted: false,
+                    }),
+                    Some("separate") => {
+                        if let Some(f) = fields.last_mut() {
+                            f.result = true;
+                        }
+                    }
+                    Some("end") => {
+                        fields.pop();
+                    }
+                    _ => {}
+                }
+            }
+            (Ns::W, "instrText") => {
+                hidden = true;
+                if let Some(f) = fields.last_mut() {
+                    f.instr.push_str(&c.text);
+                }
+            }
+            (Ns::W, local @ ("footnoteReference" | "endnoteReference")) => {
+                let custom = c
+                    .attr("customMarkFollows")
+                    .is_some_and(|v| matches!(v, "1" | "true" | "on"));
+                object = Some(match c.attr("id").and_then(|v| v.parse().ok()) {
+                    Some(id) if !custom => ObjectKind::NoteRef {
+                        id,
+                        endnote: local == "endnoteReference",
+                        props: props(),
+                    },
+                    _ => ObjectKind::Hidden,
+                });
+            }
+            (Ns::W, local @ ("footnoteRef" | "endnoteRef")) => {
+                object = Some(ObjectKind::NoteRef {
+                    id: -1,
+                    endnote: local == "endnoteRef",
+                    props: props(),
+                });
+            }
             (Ns::W, "t") => s.push_str(&c.text),
             (Ns::W, "tab" | "ptab") => s.push('\t'),
             (Ns::W, "br") => s.push(match c.attr("type") {
@@ -283,6 +373,24 @@ fn run_from_node(r: &Node, src: &[u8], text: &mut String, out: &mut Vec<Child>) 
             // VML pictures, OLE objects, field codes, deleted text, note references, …
             _ => hidden = true,
         }
+    }
+    // The result of a PAGE / NUMPAGES field: the first result run stands for the number.
+    if object.is_none()
+        && !hidden
+        && let Some(f) = fields.last_mut()
+        && f.result
+        && let Some(total) = f.page_kind()
+    {
+        object = Some(if f.emitted {
+            ObjectKind::Hidden
+        } else {
+            f.emitted = true;
+            ObjectKind::PageField {
+                total,
+                cached: s.clone(),
+                props: props(),
+            }
+        });
     }
     if let Some(kind) = object.or(hidden.then_some(ObjectKind::Hidden)) {
         if !matches!(kind, ObjectKind::Hidden) {
@@ -499,6 +607,34 @@ mod tests {
         let out = String::from_utf8(d.to_document_xml()).unwrap();
         assert!(out.contains(r#"<w:p w14:x="1"><w:pPr><w:jc w:val="center"/></w:pPr><w:hyperlink r:id="rId1"><w:r><w:t xml:space="preserve">links &amp; more</w:t></w:r></w:hyperlink><w:bookmarkStart w:id="0" w:name="b"/><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p>"#), "{out}");
         assert!(out.ends_with("</w:body></w:document>"));
+    }
+
+    #[test]
+    fn page_fields_and_note_references() {
+        let xml = doc(
+            r#"<w:p><w:r><w:t>Page </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>4</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:fldSimple w:instr=" NUMPAGES "><w:r><w:t>9</w:t></w:r></w:fldSimple><w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="2"/></w:r></w:p>"#,
+        );
+        let body = parse_document(xml.as_bytes()).unwrap();
+        let Block::Para(p) = &body.blocks[0] else {
+            panic!()
+        };
+        assert_eq!(p.text, "Page \u{fffc}\u{fffc}\u{fffc}");
+        let kinds: Vec<_> = p.objects().map(|(_, k)| k.clone()).collect();
+        assert!(
+            matches!(&kinds[0], ObjectKind::PageField { total: false, cached, .. } if cached == "4")
+        );
+        assert!(matches!(
+            &kinds[1],
+            ObjectKind::PageField { total: true, .. }
+        ));
+        assert!(matches!(
+            &kinds[2],
+            ObjectKind::NoteRef {
+                id: 2,
+                endnote: false,
+                ..
+            }
+        ));
     }
 
     #[test]

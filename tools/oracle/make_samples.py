@@ -134,12 +134,60 @@ def build_long(word, rng, pages: int):
     return doc
 
 
+WD_HF_PRIMARY, WD_HF_FIRST = 1, 2
+WD_FIELD_PAGE, WD_FIELD_NUMPAGES = 33, 26
+WD_CHARACTER, WD_COLLAPSE_END = 1, 0
+
+
+def story_end(story_range):
+    """A collapsed range just before a story's final paragraph mark."""
+    r = story_range.Duplicate
+    r.MoveEnd(WD_CHARACTER, -1)
+    r.Collapse(WD_COLLAPSE_END)
+    return r
+
+
+def append(story, text: str = "", field: int | None = None):
+    r = story_end(story.Range)
+    if text:
+        r.InsertAfter(text)
+        r = story_end(story.Range)
+    if field is not None:
+        r.Fields.Add(r, field)
+
+
+def build_notes(word, rng):
+    """Headers and footers (first page different, PAGE / NUMPAGES fields), footnotes, endnotes."""
+    doc = new_doc(word)
+    doc.Content.Text = "\r".join(paragraphs(rng, 16))
+    sec = doc.Sections(1)
+    sec.PageSetup.DifferentFirstPageHeaderFooter = True
+    header = sec.Headers(WD_HF_PRIMARY)
+    append(header, "ox-office notes sample\tPage ", WD_FIELD_PAGE)
+    append(header, " of ", WD_FIELD_NUMPAGES)
+    sec.Headers(WD_HF_FIRST).Range.Text = "First page header"
+    footer = sec.Footers(WD_HF_PRIMARY)
+    footer.Range.Text = "Footer — "
+    footer.Range.ParagraphFormat.Alignment = 1  # centred
+    append(footer, "", WD_FIELD_PAGE)
+    for i in range(1, 17, 2):
+        r = story_end(doc.Paragraphs(i).Range)
+        note = doc.Footnotes.Add(r)
+        note.Range.InsertAfter(" " + words(rng, rng.randint(6, 40)))
+    for i in (4, 10):
+        r = story_end(doc.Paragraphs(i).Range)
+        note = doc.Endnotes.Add(r)
+        note.Range.InsertAfter(" " + words(rng, rng.randint(10, 30)))
+    return doc
+
+
 SAMPLES = {
     "plain": build_plain,
     "fonts": build_fonts,
     "spacing": build_spacing,
     "lists": build_lists,
     "table": build_table,
+    "notes": build_notes,
 }
 
 
@@ -147,12 +195,13 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out", type=Path, default=Path(__file__).parents[2] / "corpus" / "self")
     ap.add_argument("--long-pages", type=int, default=0, help="also build long-<N>p.docx (perf doc)")
+    ap.add_argument("--only", nargs="*", help="build only these samples")
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
     word = start_word()
     try:
-        builds = dict(SAMPLES)
+        builds = {k: v for k, v in SAMPLES.items() if not args.only or k in args.only}
         if args.long_pages:
             builds[f"long-{args.long_pages}p"] = lambda w, r: build_long(w, r, args.long_pages)
         for name, build in builds.items():

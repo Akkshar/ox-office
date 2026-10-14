@@ -1,8 +1,8 @@
 //! Parsing of property elements: `w:rPr`, `w:pPr`, `w:sectPr`, `w:tblPr`.
 
 use wp_model::{
-    Align, FontName, LineSpacing, NumRef, ParaProps, RunProps, SectionProps, SectionStart, TabKind,
-    TabStop, ThemeFont, VertAlign,
+    Align, FontName, HeaderFooterRefs, LineSpacing, NumRef, ParaProps, RunProps, SectionProps,
+    SectionStart, TabKind, TabStop, ThemeFont, VertAlign,
 };
 
 use crate::tree::Node;
@@ -203,7 +203,28 @@ pub fn parse_sect(n: &Node) -> SectionProps {
         s.margin_bottom = get("bottom", s.margin_bottom);
         s.margin_left = get("left", s.margin_left);
         s.margin_right = get("right", s.margin_right);
+        s.header_margin = get("header", s.header_margin);
+        s.footer_margin = get("footer", s.footer_margin);
     }
+    let mut hf = HeaderFooterRefs::default();
+    for (local, slots) in [
+        ("headerReference", &mut hf.headers),
+        ("footerReference", &mut hf.footers),
+    ] {
+        for r in n.ws(local) {
+            let i = match r.attr("type") {
+                Some("first") => 1,
+                Some("even") => 2,
+                _ => 0,
+            };
+            // The relationship id attribute is `r:id` (any prefix bound to the r namespace).
+            if let Some(id) = r.attr("id") {
+                slots[i] = Some(id.to_owned());
+            }
+        }
+    }
+    s.hf = std::sync::Arc::new(hf);
+    s.title_page = toggle(n, "titlePg").unwrap_or(false);
     s.start = match w_val(n, "type") {
         Some("continuous") => SectionStart::Continuous,
         Some("evenPage") => SectionStart::EvenPage,

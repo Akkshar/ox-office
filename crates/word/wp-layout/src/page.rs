@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use wp_model::{Align, Block, Document, SectionProps, SectionStart, Table, TableWidth, VMerge};
+use wp_model::{
+    Align, Block, Document, HeaderFooterRefs, SectionProps, SectionStart, Table, TableWidth, VMerge,
+};
 
 use crate::lines::ParaLayout;
 use crate::plan::ParaPlan;
@@ -22,6 +24,8 @@ pub struct ParaLay {
     pub label: Option<crate::style::Label>,
     /// Planned but not yet shaped and broken into lines.
     pub dirty: bool,
+    /// Note references: (byte offset, endnote, note id).
+    pub notes: Vec<(u32, bool, i64)>,
 }
 
 impl ParaLay {
@@ -230,6 +234,14 @@ pub enum PageItem {
         h: f32,
         color: u32,
     },
+    /// A header, footer or note (by story index) placed with its top-left at (x, y), on the
+    /// page numbered `page`.
+    Story {
+        story: u32,
+        x: f32,
+        y: f32,
+        page: u32,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -247,15 +259,49 @@ pub struct Paginated {
     pub block_lines: Vec<(u32, u32)>,
 }
 
+/// Content laid out apart from the body.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum StoryKey {
+    /// A header or footer part, by relationship id.
+    HeaderFooter(String),
+    Footnote(i64),
+    Endnote(i64),
+}
+
+/// What pagination needs to know about headers, footers and notes.
+#[derive(Debug, Default)]
+pub struct StoryInfo {
+    /// Story index and height, by key.
+    pub index: std::collections::HashMap<StoryKey, (u32, f32)>,
+    pub even_odd: bool,
+    /// Endnotes in reference order.
+    pub endnotes: Vec<i64>,
+}
+
+/// Space above the footnotes, holding the separator rule.
+const NOTE_GAP: f32 = 12.0;
+const NOTE_RULE_W: f32 = 144.0;
+
 struct Prev {
     style: Option<String>,
     contextual: bool,
     after: f32,
 }
 
-struct Pager {
+struct Pager<'a> {
     pages: Vec<Page>,
     sect: SectionProps,
+    /// The current section's headers and footers, with inherited ones filled in.
+    hf: HeaderFooterRefs,
+    /// The next page starts a section (it gets the first-page header).
+    sect_first: bool,
+    info: &'a StoryInfo,
+    body_top: f32,
+    body_bottom: f32,
+    /// Footnotes waiting for the bottom of the current page: (story, height).
+    notes: Vec<(u32, f32)>,
+    /// Their total height, including the separator.
+    notes_h: f32,
     y: f32,
     /// The current page began because content overflowed (suppresses space before).
     flowed: bool,
@@ -263,12 +309,12 @@ struct Pager {
     line_order: Vec<(u32, u32)>,
 }
 
-impl Pager {
+impl Pager<'_> {
     fn top(&self) -> f32 {
-        self.sect.margin_top
+        self.body_top
     }
     fn bottom(&self) -> f32 {
-        self.sect.page_height - self.sect.margin_bottom
+        self.body_bottom - self.notes_h
     }
     fn left(&self) -> f32 {
         self.sect.margin_left
@@ -277,15 +323,110 @@ impl Pager {
         self.y <= self.top() + EPS
     }
 
+    fn story(&self, key: StoryKey) -> Option<(u32, f32)> {
+        self.info.index.get(&key).copied()
+    }
+
     fn new_page(&mut self, flowed: bool) {
+        self.flush_notes();
+        let number = self.pages.len() as u32 + 1;
         self.pages.push(Page {
             width: self.sect.page_width,
             height: self.sect.page_height,
             items: Vec::new(),
         });
+        // Header and footer: first page of a section, even page, or default.
+        let slot = if std::mem::take(&mut self.sect_first) && self.sect.title_page {
+            1
+        } else if self.info.even_odd && number.is_multiple_of(2) {
+            2
+        } else {
+            0
+        };
+        let s = &self.sect;
+        self.body_top = s.margin_top;
+        self.body_bottom = s.page_height - s.margin_bottom;
+        let (header, footer) = (self.hf.headers[slot].clone(), self.hf.footers[slot].clone());
+        if let Some((story, h)) = header.and_then(|id| self.story(StoryKey::HeaderFooter(id))) {
+            let (x, y) = (self.sect.margin_left, self.sect.header_margin);
+            self.push(PageItem::Story {
+                story,
+                x,
+                y,
+                page: number,
+            });
+            // A header taller than the top margin pushes the body down.
+            self.body_top = self.body_top.max(y + h);
+        }
+        if let Some((story, h)) = footer.and_then(|id| self.story(StoryKey::HeaderFooter(id))) {
+            let x = self.sect.margin_left;
+            let y = self.sect.page_height - self.sect.footer_margin - h;
+            self.push(PageItem::Story {
+                story,
+                x,
+                y,
+                page: number,
+            });
+            self.body_bottom = self.body_bottom.min(y);
+        }
+        self.body_bottom = self.body_bottom.max(self.body_top + 36.0);
         self.y = self.top();
         self.flowed = flowed;
         self.prev = None;
+    }
+
+    /// Places the current page's footnotes at the bottom of its text area.
+    fn flush_notes(&mut self) {
+        if self.notes.is_empty() {
+            return;
+        }
+        let x = self.left();
+        let mut y = self.body_bottom - self.notes_h;
+        self.push(PageItem::Rect {
+            x,
+            y: y + NOTE_GAP / 2.0,
+            w: NOTE_RULE_W,
+            h: BORDER,
+            color: BORDER_COLOR,
+        });
+        y += NOTE_GAP;
+        let page = self.pages.len() as u32;
+        for (story, h) in std::mem::take(&mut self.notes) {
+            self.push(PageItem::Story { story, x, y, page });
+            y += h;
+        }
+        self.notes_h = 0.0;
+    }
+
+    /// Footnotes referenced from line `l` of `p`: (story, height).
+    fn line_notes(&self, p: &ParaLay, l: usize) -> Vec<(u32, f32)> {
+        if p.notes.is_empty() {
+            return Vec::new();
+        }
+        let lines = &p.layout.lines;
+        let start = lines[l].byte_start;
+        let end = lines.get(l + 1).map_or(u32::MAX, |n| n.byte_start);
+        p.notes
+            .iter()
+            .filter(|(at, endnote, _)| !endnote && (start..end).contains(at))
+            .filter_map(|(_, _, id)| self.story(StoryKey::Footnote(*id)))
+            .collect()
+    }
+
+    /// Height the notes add to the page (including the separator for the first ones).
+    fn notes_height(&self, notes: &[(u32, f32)], pending: f32) -> f32 {
+        let h: f32 = notes.iter().map(|n| n.1).sum();
+        if h > 0.0 && self.notes_h + pending == 0.0 {
+            h + NOTE_GAP
+        } else {
+            h
+        }
+    }
+
+    fn add_notes(&mut self, notes: Vec<(u32, f32)>) {
+        let add = self.notes_height(&notes, 0.0);
+        self.notes_h += add;
+        self.notes.extend(notes);
     }
 
     fn push(&mut self, item: PageItem) -> (u32, u32) {
@@ -339,9 +480,17 @@ impl Pager {
         let n = lay.lines.len();
         let mut li = 0usize;
         while li < n {
+            // How many lines fit, leaving room for the footnotes they reference.
             let mut k = 0usize;
             let mut yy = self.y;
-            while li + k < n && yy + lay.lines[li + k].height <= self.bottom() + EPS {
+            let mut pending = 0.0f32;
+            while li + k < n {
+                let notes = self.line_notes(p, li + k);
+                let add = self.notes_height(&notes, pending);
+                if yy + lay.lines[li + k].height > self.bottom() - pending - add + EPS {
+                    break;
+                }
+                pending += add;
                 yy += lay.lines[li + k].height;
                 k += 1;
                 if lay.lines[li + k - 1].end_kind == crate::lines::LineEnd::Page {
@@ -378,6 +527,8 @@ impl Pager {
                 if editable {
                     self.line_order.push(at);
                 }
+                let notes = self.line_notes(p, l);
+                self.add_notes(notes);
                 self.y += lay.lines[l].height;
             }
             li += k;
@@ -483,6 +634,8 @@ impl Pager {
                     if editable {
                         self.line_order.push(at);
                     }
+                    let notes = self.line_notes(p, l);
+                    self.add_notes(notes);
                     *cy += line.height;
                 }
                 *cy += p.layout.space_after;
@@ -524,6 +677,74 @@ impl Pager {
             BlockLay::None => {}
         }
     }
+
+    /// Endnotes after the body text, each kept on one page.
+    fn place_endnotes(&mut self) {
+        let notes: Vec<(u32, f32)> = self
+            .info
+            .endnotes
+            .iter()
+            .filter_map(|id| self.story(StoryKey::Endnote(*id)))
+            .collect();
+        if notes.is_empty() {
+            return;
+        }
+        if self.y + NOTE_GAP > self.bottom() {
+            self.new_page(true);
+        }
+        let x = self.left();
+        self.push(PageItem::Rect {
+            x,
+            y: self.y + NOTE_GAP / 2.0,
+            w: NOTE_RULE_W,
+            h: BORDER,
+            color: BORDER_COLOR,
+        });
+        self.y += NOTE_GAP;
+        for (story, h) in notes {
+            if !self.at_top() && self.y + h > self.bottom() + EPS {
+                self.new_page(true);
+            }
+            let page = self.pages.len() as u32;
+            self.push(PageItem::Story {
+                story,
+                x,
+                y: self.y,
+                page,
+            });
+            self.y += h;
+        }
+    }
+}
+
+/// Lays out a header, footer or note on its own (no page breaks), from y = 0. Returns its
+/// items (block indexes refer to the story's blocks) and height.
+pub fn place_story(blocks: &[BlockLay]) -> (Vec<PageItem>, f32) {
+    let info = StoryInfo::default();
+    let mut pager = Pager {
+        pages: vec![Page {
+            width: 0.0,
+            height: f32::MAX,
+            items: Vec::new(),
+        }],
+        sect: SectionProps::default(),
+        hf: HeaderFooterRefs::default(),
+        sect_first: false,
+        info: &info,
+        body_top: 0.0,
+        body_bottom: f32::MAX,
+        notes: Vec::new(),
+        notes_h: 0.0,
+        y: 0.0,
+        flowed: false,
+        prev: None,
+        line_order: Vec::new(),
+    };
+    let mut y = 0.0;
+    for (i, b) in blocks.iter().enumerate() {
+        pager.place_static(b, i as u32, Vec::new(), 0.0, &mut y, false);
+    }
+    (pager.pages.pop().map(|p| p.items).unwrap_or_default(), y)
 }
 
 fn first_line_height(b: &BlockLay) -> Option<f32> {
@@ -547,25 +768,62 @@ pub fn block_sections(doc: &Document) -> Vec<(usize, SectionProps)> {
         .iter()
         .filter(|b| matches!(b, Block::Para(p) if p.section.is_some()))
         .count();
-    let mut cur = (ends, doc.final_section);
-    let mut out = vec![cur; doc.body.len()];
+    let mut cur = (ends, doc.final_section.clone());
+    let mut out = vec![cur.clone(); doc.body.len()];
     for (i, b) in doc.body.iter().enumerate().rev() {
         if let Block::Para(p) = b
-            && let Some(s) = p.section
+            && let Some(s) = &p.section
         {
-            cur = (cur.0 - 1, s);
+            cur = (cur.0 - 1, s.clone());
         }
-        out[i] = cur;
+        out[i] = cur.clone();
     }
     out
 }
 
-pub fn paginate(doc: &Document, blocks: &[BlockLay]) -> Paginated {
-    let sections = block_sections(doc);
-    let first = sections.first().map_or(doc.final_section, |s| s.1);
+/// Each section's header/footer references, with kinds it doesn't define inherited from the
+/// previous section (as Word does).
+fn resolve_headers(sections: &[(usize, SectionProps)]) -> Vec<HeaderFooterRefs> {
+    let mut out: Vec<HeaderFooterRefs> = Vec::new();
+    for (n, s) in sections {
+        if *n < out.len() {
+            continue;
+        }
+        let mut r = (*s.hf).clone();
+        if let Some(prev) = out.last() {
+            for i in 0..3 {
+                if r.headers[i].is_none() {
+                    r.headers[i] = prev.headers[i].clone();
+                }
+                if r.footers[i].is_none() {
+                    r.footers[i] = prev.footers[i].clone();
+                }
+            }
+        }
+        while out.len() < *n {
+            out.push(r.clone());
+        }
+        out.push(r);
+    }
+    out
+}
+
+pub fn paginate(doc: &Document, blocks: &[BlockLay], info: &StoryInfo) -> Paginated {
+    let mut sections = block_sections(doc);
+    if sections.is_empty() {
+        sections.push((0, doc.final_section.clone()));
+    }
+    let headers = resolve_headers(&sections);
     let mut pager = Pager {
         pages: Vec::new(),
-        sect: first,
+        sect: sections[0].1.clone(),
+        hf: headers.first().cloned().unwrap_or_default(),
+        sect_first: true,
+        info,
+        body_top: 0.0,
+        body_bottom: 0.0,
+        notes: Vec::new(),
+        notes_h: 0.0,
         y: 0.0,
         flowed: false,
         prev: None,
@@ -575,8 +833,10 @@ pub fn paginate(doc: &Document, blocks: &[BlockLay]) -> Paginated {
     let mut block_lines = Vec::with_capacity(blocks.len());
     for (i, b) in blocks.iter().enumerate() {
         if i > 0 && sections[i].0 != sections[i - 1].0 {
-            pager.sect = sections[i].1;
+            pager.sect = sections[i].1.clone();
+            pager.hf = headers.get(sections[i].0).cloned().unwrap_or_default();
             if pager.sect.start != SectionStart::Continuous {
+                pager.sect_first = true;
                 pager.new_page(false);
             }
         }
@@ -585,6 +845,8 @@ pub fn paginate(doc: &Document, blocks: &[BlockLay]) -> Paginated {
         pager.place_flow(b, i as u32, Vec::new(), next_first);
         block_lines.push((start, pager.line_order.len() as u32 - start));
     }
+    pager.place_endnotes();
+    pager.flush_notes();
     Paginated {
         pages: pager.pages,
         line_order: pager.line_order,

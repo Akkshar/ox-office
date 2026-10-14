@@ -337,8 +337,15 @@ pub enum SectionStart {
     NextColumn,
 }
 
+/// A section's header and footer parts (relationship ids), as `[default, first, even]`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HeaderFooterRefs {
+    pub headers: [Option<String>; 3],
+    pub footers: [Option<String>; 3],
+}
+
 /// Page geometry of a section, in points.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SectionProps {
     pub page_width: f32,
     pub page_height: f32,
@@ -346,7 +353,14 @@ pub struct SectionProps {
     pub margin_bottom: f32,
     pub margin_left: f32,
     pub margin_right: f32,
+    /// Distance from the page edge to the header's top / the footer's bottom.
+    pub header_margin: f32,
+    pub footer_margin: f32,
     pub start: SectionStart,
+    /// The first page of the section has its own header and footer (`w:titlePg`).
+    pub title_page: bool,
+    /// Header/footer references; missing kinds are inherited from the previous section.
+    pub hf: Arc<HeaderFooterRefs>,
 }
 
 impl Default for SectionProps {
@@ -359,7 +373,11 @@ impl Default for SectionProps {
             margin_bottom: 72.0,
             margin_left: 72.0,
             margin_right: 72.0,
+            header_margin: 36.0,
+            footer_margin: 36.0,
             start: SectionStart::NextPage,
+            title_page: false,
+            hf: Arc::default(),
         }
     }
 }
@@ -376,12 +394,15 @@ impl SectionProps {
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub default_tab_pt: f32,
+    /// Odd and even pages have different headers and footers (`w:evenAndOddHeaders`).
+    pub even_and_odd_headers: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings {
             default_tab_pt: 36.0,
+            even_and_odd_headers: false,
         }
     }
 }
@@ -398,9 +419,20 @@ pub enum ObjectKind {
     },
     /// A visible object we can't render yet (chart, equation, …); drawn as a box.
     Placeholder { width_pt: f32, height_pt: f32 },
-    /// A footnote or endnote reference mark (`w:footnoteReference`, `w:endnoteReference`, and
-    /// `w:footnoteRef` inside the note itself), drawn as its superscript number.
-    NoteRef { id: i64, endnote: bool },
+    /// A footnote or endnote reference mark (`w:footnoteReference`, `w:endnoteReference`), drawn
+    /// as its number. `id` is -1 for the mark inside the note itself (`w:footnoteRef`).
+    NoteRef {
+        id: i64,
+        endnote: bool,
+        props: Arc<RunProps>,
+    },
+    /// The result of a PAGE (or, with `total`, NUMPAGES) field: drawn as the page number where
+    /// it's known (headers and footers), else as the result Word saved.
+    PageField {
+        total: bool,
+        cached: String,
+        props: Arc<RunProps>,
+    },
     /// Tracked deleted text (`w:del/w:r/w:delText`), drawn struck through when markup is shown.
     Deleted(String),
     /// Zero-width, not displayed: field codes, floating drawings, etc.
@@ -646,6 +678,11 @@ pub struct Document {
     pub image_parts: HashMap<String, String>,
     /// External hyperlink relationship id -> target URL.
     pub hyperlinks: HashMap<String, String>,
+    /// Header and footer content by relationship id.
+    pub headers_footers: HashMap<String, Vec<Block>>,
+    /// Footnote and endnote content by note id.
+    pub footnotes: HashMap<i64, Vec<Block>>,
+    pub endnotes: HashMap<i64, Vec<Block>>,
 }
 
 impl Document {

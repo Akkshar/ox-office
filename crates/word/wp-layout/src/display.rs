@@ -8,7 +8,7 @@ use wp_model::{Align, Document};
 use crate::lines::{Line, LineEnd, place_line};
 use crate::page::{PageItem, ParaLay};
 use crate::plan::{GKind, LABEL, PGlyph, SegKind};
-use crate::{Engine, lay_at, para_at};
+use crate::{Engine, StoryLay, lay_at, para_at, para_in, story_blocks};
 
 /// A caret position: an editable paragraph — a body paragraph (by block index) or a paragraph
 /// in a cell of a body-level table (`cell` = row, column, paragraph index) — and a byte offset.
@@ -122,17 +122,31 @@ impl Engine {
             items: Vec::new(),
         };
         let n = pg.items.len();
+        let total = self.pages.len() as u32;
         for i in 0..n {
-            match &self.pages[page].items[i] {
-                PageItem::Rect { x, y, w, h, color } => out.items.push(Item::Rect {
-                    x: *x,
-                    y: *y,
-                    w: *w,
-                    h: *h,
-                    color: *color,
-                }),
+            match self.pages[page].items[i].clone() {
+                PageItem::Rect { x, y, w, h, color } => {
+                    out.items.push(Item::Rect { x, y, w, h, color })
+                }
+                PageItem::Story {
+                    story,
+                    x,
+                    y,
+                    page: number,
+                } => {
+                    let Some(st) = self.stories.get(story as usize) else {
+                        continue;
+                    };
+                    if st.page_fields {
+                        let (key, width, note) = (st.key.clone(), st.width, st.this_note.clone());
+                        let fresh = self.lay_story(doc, key, width, note, Some((number, total)));
+                        self.emit_story(doc, &fresh, x, y, &mut out.items);
+                    } else {
+                        let st = &self.stories[story as usize];
+                        self.emit_story(doc, st, x, y, &mut out.items);
+                    }
+                }
                 PageItem::Line { block, nested, .. } => {
-                    let (block, nested) = (*block, nested.clone());
                     let Some(text) =
                         para_at(doc, block, nested.as_deref()).map(|p| p.text.as_str())
                     else {
@@ -146,6 +160,62 @@ impl Engine {
             }
         }
         out
+    }
+
+    /// Draws a story's lines and rectangles with its top-left at (dx, dy).
+    fn emit_story(&self, doc: &Document, st: &StoryLay, dx: f32, dy: f32, out: &mut Vec<Item>) {
+        let blocks = story_blocks(doc, &st.key);
+        let mut shaped: std::collections::HashMap<crate::ParaKey, Arc<Vec<PGlyph>>> =
+            Default::default();
+        for it in &st.items {
+            match it {
+                PageItem::Rect { x, y, w, h, color } => out.push(Item::Rect {
+                    x: dx + x,
+                    y: dy + y,
+                    w: *w,
+                    h: *h,
+                    color: *color,
+                }),
+                PageItem::Line {
+                    block,
+                    nested,
+                    line,
+                    x,
+                    y,
+                } => {
+                    let (Some(p), Some(lay)) = (
+                        para_in(blocks, *block, nested.as_deref()),
+                        lay_at(&st.blocks, *block, nested.as_deref()),
+                    ) else {
+                        continue;
+                    };
+                    let Some(&l) = lay.layout.lines.get(*line as usize) else {
+                        continue;
+                    };
+                    let glyphs = shaped
+                        .entry((*block, nested.clone()))
+                        .or_insert_with(|| {
+                            Arc::new(crate::plan::shape(
+                                &lay.plan,
+                                &p.text,
+                                &self.shapers,
+                                &self.fonts,
+                            ))
+                        })
+                        .clone();
+                    let ctx = LineCtx {
+                        lay,
+                        glyphs,
+                        line: l,
+                        line_no: *line as usize,
+                        x: dx + x,
+                        y: dy + y,
+                    };
+                    emit_line(&ctx, &p.text, out);
+                }
+                PageItem::Story { .. } => {}
+            }
+        }
     }
 
     /// Lines of a body block in `line_order`.
@@ -246,7 +316,7 @@ impl Engine {
     fn hit_line(&mut self, doc: &Document, page: usize, item: usize, x: f32) -> Option<DocPos> {
         let (block, nested) = match &self.pages[page].items[item] {
             PageItem::Line { block, nested, .. } => (*block, nested.clone()),
-            PageItem::Rect { .. } => return None,
+            _ => return None,
         };
         let text_len = para_at(doc, block, nested.as_deref())?.text.len();
         let at = |offset: usize| DocPos::from_item(block, nested.as_deref(), offset);
@@ -394,7 +464,7 @@ impl Engine {
         let (page, item) = self.line_order[li];
         match &self.pages[page as usize].items[item as usize] {
             PageItem::Line { y, .. } => Some((page as usize, *y)),
-            PageItem::Rect { .. } => None,
+            _ => None,
         }
     }
 }
@@ -476,9 +546,24 @@ fn emit_line(ctx: &LineCtx<'_>, text: &str, items: &mut Vec<Item>) {
     let mut runs: Vec<Item> = Vec::new();
     let mut decorations = Vec::new();
 
+    // Text drawn for an object (note or page number) at byte `c`, if any.
+    let alt = |c: u32| -> Option<&str> {
+        if c == LABEL
+            || !text
+                .get(c as usize..)
+                .is_some_and(|t| t.starts_with('\u{fffc}'))
+        {
+            return None;
+        }
+        plan.segs.iter().find_map(|s| match &s.kind {
+            SegKind::Alt(a) if !s.label && s.start == c => Some(a.as_str()),
+            _ => None,
+        })
+    };
     let mut k = 0;
     while k < lg.len() {
         let g = lg[k];
+        let galt = alt(g.cluster);
         if let GKind::Object(si) = g.kind {
             if let SegKind::Object { w, h, image } = &plan.segs[si as usize].kind {
                 let (x, y) = (ctx.x + pos[k].0, baseline - h);
@@ -504,6 +589,10 @@ fn emit_line(ctx: &LineCtx<'_>, text: &str, items: &mut Vec<Item>) {
             && lg[e].face == g.face
             && lg[e].style == g.style
             && (lg[e].cluster == LABEL) == (g.cluster == LABEL)
+            && match galt {
+                Some(_) => lg[e].cluster == g.cluster,
+                None => alt(lg[e].cluster).is_none(),
+            }
         {
             e += 1;
         }
@@ -536,14 +625,16 @@ fn emit_line(ctx: &LineCtx<'_>, text: &str, items: &mut Vec<Item>) {
             .max()
             .unwrap_or(lo)
             .clamp(lo, src.len());
-        let run_text = if g.cluster == LABEL {
+        let run_text = if let Some(a) = galt {
+            a.to_owned()
+        } else if g.cluster == LABEL {
             src.to_owned()
         } else {
             src[lo..hi].to_owned()
         };
         let ranges = (k..e)
             .map(|i| {
-                if g.cluster == LABEL {
+                if g.cluster == LABEL || galt.is_some() {
                     0..run_text.len()
                 } else {
                     let c = lg[i].cluster as usize;

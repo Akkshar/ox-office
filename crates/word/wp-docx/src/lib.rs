@@ -35,6 +35,10 @@ const REL_THEME: &str = "/theme";
 const REL_SETTINGS: &str = "/settings";
 const REL_IMAGE: &str = "/image";
 const REL_HYPERLINK: &str = "/hyperlink";
+const REL_HEADER: &str = "/header";
+const REL_FOOTER: &str = "/footer";
+const REL_FOOTNOTES: &str = "/footnotes";
+const REL_ENDNOTES: &str = "/endnotes";
 
 /// An open .docx: the package (for saving and images) plus the parsed document.
 pub struct DocxFile {
@@ -111,6 +115,18 @@ pub fn from_package(mut package: Package) -> Result<DocxFile> {
             }
         } else if ty.ends_with(REL_IMAGE) {
             doc.image_parts.insert(rel.id.clone(), rel.target.clone());
+        } else if ty.ends_with(REL_HEADER) || ty.ends_with(REL_FOOTER) {
+            if let Ok(blocks) = parts::parse_story(&bytes) {
+                doc.headers_footers.insert(rel.id.clone(), blocks);
+            }
+        } else if ty.ends_with(REL_FOOTNOTES) {
+            if let Ok(n) = parts::parse_notes(&bytes) {
+                doc.footnotes = n;
+            }
+        } else if ty.ends_with(REL_ENDNOTES)
+            && let Ok(n) = parts::parse_notes(&bytes)
+        {
+            doc.endnotes = n;
         }
     }
     Ok(DocxFile {
