@@ -8,7 +8,10 @@ use std::path::Path;
 use ox_opc::Package;
 use wp_model::Document;
 
+pub use edits::{BUILTIN_STYLES, PackageEdits};
+
 mod body;
+mod edits;
 mod parts;
 mod props;
 mod template;
@@ -38,6 +41,8 @@ pub struct DocxFile {
     /// Part name of the main document, e.g. `/word/document.xml`.
     pub main_part: String,
     pub doc: Document,
+    /// Styles, lists and pictures added while editing, applied on save.
+    pub edits: PackageEdits,
 }
 
 pub fn open(path: impl AsRef<Path>) -> Result<DocxFile> {
@@ -68,6 +73,7 @@ pub fn from_package(mut package: Package) -> Result<DocxFile> {
         doc.xml_prefix = prefix;
     }
 
+    let mut edits = PackageEdits::default();
     for rel in package.relationships(&main_part)? {
         if rel.external {
             continue;
@@ -82,10 +88,12 @@ pub fn from_package(mut package: Package) -> Result<DocxFile> {
             continue;
         };
         if ty.ends_with(REL_STYLES) {
+            edits.styles_part = Some(rel.target.clone());
             if let Ok(s) = parts::parse_styles(&bytes) {
                 doc.styles = s;
             }
         } else if ty.ends_with(REL_NUMBERING) {
+            edits.numbering_part = Some(rel.target.clone());
             if let Ok(n) = parts::parse_numbering(&bytes) {
                 doc.numbering = n;
             }
@@ -105,6 +113,7 @@ pub fn from_package(mut package: Package) -> Result<DocxFile> {
         package,
         main_part,
         doc,
+        edits,
     })
 }
 
@@ -115,14 +124,21 @@ fn strip_bom(xml: &[u8]) -> &[u8] {
 impl DocxFile {
     /// Writes the document to `path` (atomically). Unedited content is copied verbatim.
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<()> {
-        let xml = self.doc.to_document_xml();
-        self.package.save_as(path, &[(&self.main_part, &xml)])?;
+        let parts = self.save_parts()?;
+        let refs: Vec<(&str, &[u8])> = parts
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_slice()))
+            .collect();
+        self.package.save_as(path, &refs)?;
         Ok(())
     }
 
     /// The bytes of an image referenced by relationship id.
     pub fn image_bytes(&mut self, rel_id: &str) -> Option<Vec<u8>> {
         let part = self.doc.image_parts.get(rel_id)?.clone();
+        if let Some(b) = self.added_part(&part) {
+            return Some(b.to_vec());
+        }
         self.package.read_part(&part).ok()
     }
 }

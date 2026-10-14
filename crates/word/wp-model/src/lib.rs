@@ -15,9 +15,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 mod edit;
+mod format;
 mod xml;
 
 pub use edit::balance_markers;
+pub use format::{HIGHLIGHTS, ParaEdit, RunEdit, edit_run_props};
 pub use xml::escape_text;
 
 /// A verbatim XML fragment from the source document.

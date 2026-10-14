@@ -525,11 +525,14 @@ fn emit_line(ctx: &LineCtx<'_>, text: &str, items: &mut Vec<Item>) {
             })
             .collect::<Vec<_>>();
         if let Some(color) = style.highlight {
+            // Highlight covers the text height, not the whole (possibly spaced-out) line.
+            let top = (baseline + style.shift - style.size * 0.95).max(ctx.y);
+            let h = (style.size * 1.25).min(ctx.y + ctx.line.height - top);
             highlights.push(Item::Rect {
                 x: x0,
-                y: ctx.y,
+                y: top,
                 w: x1 - x0,
-                h: ctx.line.height,
+                h,
                 color,
             });
         }

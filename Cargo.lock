@@ -5800,6 +5800,9 @@ dependencies = [
 [[package]]
 name = "wp-model"
 version = "0.0.1"
+dependencies = [
+ "quick-xml 0.42.0",
+]
 
 [[package]]
 name = "write-fonts"

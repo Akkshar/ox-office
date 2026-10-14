@@ -144,6 +144,8 @@ struct FileRef {
 pub struct FontDb {
     /// lowercase family -> style -> file
     families: HashMap<String, HashMap<FaceKey, FileRef>>,
+    /// lowercase family -> display name
+    display: HashMap<String, String>,
     faces: Vec<FontFace>,
     loaded: HashMap<(PathBuf, u32), FaceId>,
     resolved: HashMap<(String, FaceKey), FaceId>,
@@ -192,6 +194,7 @@ impl FontDb {
     pub fn system() -> Self {
         let mut db = FontDb {
             families: HashMap::new(),
+            display: HashMap::new(),
             faces: Vec::new(),
             loaded: HashMap::new(),
             resolved: HashMap::new(),
@@ -247,6 +250,9 @@ impl FontDb {
         let name = name.split(" (").next().unwrap_or(name);
         for (index, face_name) in name.split(" & ").enumerate() {
             let (family, key) = split_style(face_name.trim());
+            self.display
+                .entry(family.to_ascii_lowercase())
+                .or_insert_with(|| family.to_owned());
             self.families
                 .entry(family.to_ascii_lowercase())
                 .or_default()
@@ -264,6 +270,18 @@ impl FontDb {
 
     pub fn faces(&self) -> &[FontFace] {
         &self.faces
+    }
+
+    /// Installed family names, sorted, for font pickers.
+    pub fn family_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .display
+            .values()
+            .filter(|n| !n.starts_with('@'))
+            .cloned()
+            .collect();
+        v.sort_by_key(|n| n.to_lowercase());
+        v
     }
 
     pub fn has_family(&self, family: &str) -> bool {

@@ -12,13 +12,11 @@ pub struct UiFont {
 
 impl UiFont {
     pub fn new(fonts: &mut FontDb) -> Self {
-        let face = fonts.resolve(
-            "Segoe UI",
-            FaceKey {
-                bold: false,
-                italic: false,
-            },
-        );
+        Self::styled(fonts, false, false)
+    }
+
+    pub fn styled(fonts: &mut FontDb, bold: bool, italic: bool) -> Self {
+        let face = fonts.resolve("Segoe UI", FaceKey { bold, italic });
         let f = fonts.face(face);
         UiFont {
             face,

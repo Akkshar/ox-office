@@ -27,9 +27,15 @@ What it does:
   - selection by mouse (click, drag, double/triple click) and keyboard;
   - undo/redo;
   - cut, copy, paste and IME input.
+- **Formats text** from the toolbar, the Format menu or Word's shortcuts:
+  - **Characters:** bold (Ctrl+B), italic (Ctrl+I), underline (Ctrl+U), strikethrough, superscript/subscript, font family and size, grow/shrink (Ctrl+] / Ctrl+[), font colour, highlight, clear formatting (Ctrl+Space).
+  - **Paragraphs:** align left/center/right/justify (Ctrl+L/E/R/J), bullets (Ctrl+Shift+L), numbering, increase/decrease indent (changes the list level inside lists), line spacing.
+  - **Styles:** Normal, Title, Subtitle, Heading 1–3 (Ctrl+Alt+1–3), Quote, plus the document's own styles. Built-in styles and list definitions are added to the file when first used.
+  - With no selection, the chosen formatting applies to what you type next, as in Word.
+- **Inserts** pictures (PNG, JPEG, GIF, BMP; scaled to fit the page width) and page breaks (Ctrl+Enter).
 - **Saves losslessly:** unchanged paragraphs, tables and every other part of the file are written back byte-for-byte. Edited paragraphs keep their paragraph and run formatting.
 - **Exports PDF**, with embedded fonts and selectable text.
-- **Shortcuts:** Ctrl+N/O/S, Ctrl+Shift+S, Ctrl+E (export PDF), Ctrl+Z/Y, Ctrl+A/X/C/V, Ctrl+=/−/0 or Ctrl+wheel (zoom). You can also drag a .docx onto the window.
+- **Shortcuts:** Ctrl+N/O/S, Ctrl+Shift+S, Ctrl+Shift+E (export PDF), Ctrl+Z/Y, Ctrl+A/X/C/V, Ctrl+=/−/0 or Ctrl+wheel (zoom). You can also drag a .docx onto the window.
 
 Not rendered yet (all preserved on save):
 - headers and footers;
@@ -41,7 +47,7 @@ Not rendered yet (all preserved on save):
 - charts and SmartArt;
 - right-to-left paragraph layout.
 
-The ribbon and formatting commands come with M3 in the plan.
+Not yet: tables you can create or edit, hyperlinks, find & replace, spell check, comments and track changes.
 
 Measured on this laptop:
 - normal documents: about 85 ms to the first frame, using 17 MB RAM;

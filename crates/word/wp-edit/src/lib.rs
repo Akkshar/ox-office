@@ -8,8 +8,12 @@
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
+use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
-use wp_model::{Block, Document, Paragraph};
+
+use wp_model::{
+    Block, Document, ObjectKind, ParaEdit, Paragraph, Raw, RunEdit, RunProps, edit_run_props,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Pos {
@@ -72,6 +76,8 @@ pub struct Editor {
     redo: Vec<Step>,
     /// Undo depth at the last save; `None` if the saved state is no longer reachable.
     saved_at: Option<usize>,
+    /// Formatting chosen with an empty selection, applied to the next typed text.
+    pending: Vec<RunEdit>,
 }
 
 impl Default for Editor {
@@ -94,10 +100,10 @@ fn para_mut(doc: &mut Document, block: usize) -> &mut Paragraph {
     }
 }
 
-/// Removes control characters that can't be stored as-is; keeps tabs and line breaks.
+/// Removes control characters that can't be stored as-is; keeps tabs, line and page breaks.
 fn clean(text: &str) -> String {
     text.chars()
-        .filter(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\u{b}'))
+        .filter(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\u{b}' | '\u{c}'))
         .filter(|c| *c != '\u{fffc}')
         .collect()
 }
@@ -109,6 +115,7 @@ impl Editor {
             undo: Vec::new(),
             redo: Vec::new(),
             saved_at: Some(0),
+            pending: Vec::new(),
         }
     }
 
@@ -412,6 +419,12 @@ impl Editor {
                 Kind::Other
             };
         let w = doc.w_prefix.clone();
+        let pending = std::mem::take(&mut self.pending);
+        let kind = if pending.is_empty() {
+            kind
+        } else {
+            Kind::Other
+        };
         Some(self.edit(doc, self.sel_range(), kind, |doc, sel| {
             Self::delete_selection_in(doc, sel);
             let mut at = sel.focus;
@@ -424,10 +437,135 @@ impl Editor {
                         offset: 0,
                     };
                 }
-                para_mut(doc, at.block).insert_text(at.offset, line);
+                let p = para_mut(doc, at.block);
+                if pending.is_empty() {
+                    p.insert_text(at.offset, line);
+                } else {
+                    // Typed text takes the caret's formatting plus the pending changes.
+                    let (mut props, mut raw) = p.run_format_at(at.offset);
+                    for e in &pending {
+                        let (np, nr) = edit_run_props(&props, raw.as_deref(), &w, e);
+                        props = Arc::new(np);
+                        raw = nr;
+                    }
+                    p.insert_run(at.offset, line, props, raw);
+                }
                 at.offset += line.len();
             }
             *sel = Selection::caret(at);
+        }))
+    }
+
+    // ------------------------------------------------------------ formatting
+
+    /// Formatting waiting to be applied to the next typed text.
+    pub fn pending(&self) -> &[RunEdit] {
+        &self.pending
+    }
+
+    pub fn clear_pending(&mut self) {
+        self.pending.clear();
+    }
+
+    /// Applies character formatting to the selection. With an empty selection the change is
+    /// remembered and applied to the next typed text (like Word's Ctrl+B before typing).
+    pub fn format_runs(&mut self, doc: &mut Document, edit: RunEdit) -> Option<Change> {
+        if self.sel.is_empty() {
+            let same_kind =
+                |e: &RunEdit| std::mem::discriminant(e) == std::mem::discriminant(&edit);
+            self.pending.retain(|e| !same_kind(e));
+            if edit == RunEdit::Clear {
+                self.pending.clear();
+            }
+            self.pending.push(edit);
+            return None;
+        }
+        let (a, b) = self.sel.ordered();
+        let w = doc.w_prefix.clone();
+        Some(self.edit(doc, a.block..b.block + 1, Kind::Other, |doc, _| {
+            for block in a.block..=b.block {
+                if let Some(Block::Para(p)) = doc.body.get_mut(block) {
+                    let s = if block == a.block { a.offset } else { 0 };
+                    let e = if block == b.block {
+                        b.offset
+                    } else {
+                        p.text.len()
+                    };
+                    p.format_range(s..e, &w, &edit);
+                }
+            }
+        }))
+    }
+
+    /// Applies paragraph formatting to every paragraph touched by the selection.
+    pub fn format_paragraphs(&mut self, doc: &mut Document, edit: ParaEdit) -> Option<Change> {
+        let (a, b) = self.sel.ordered();
+        let w = doc.w_prefix.clone();
+        Some(self.edit(doc, a.block..b.block + 1, Kind::Other, |doc, _| {
+            for block in a.block..=b.block {
+                if let Some(Block::Para(p)) = doc.body.get_mut(block) {
+                    p.format_paragraph(&w, &edit);
+                }
+            }
+        }))
+    }
+
+    /// Like [`Editor::format_paragraphs`], but computes the edit per paragraph (e.g. indent
+    /// relative to each paragraph's current indent).
+    pub fn format_each_paragraph(
+        &mut self,
+        doc: &mut Document,
+        f: impl Fn(&Paragraph) -> Option<ParaEdit>,
+    ) -> Option<Change> {
+        let (a, b) = self.sel.ordered();
+        let w = doc.w_prefix.clone();
+        Some(self.edit(doc, a.block..b.block + 1, Kind::Other, |doc, _| {
+            for block in a.block..=b.block {
+                if let Some(Block::Para(p)) = doc.body.get_mut(block)
+                    && let Some(edit) = f(p)
+                {
+                    p.format_paragraph(&w, &edit);
+                }
+            }
+        }))
+    }
+
+    /// Direct formatting at the caret (or the selection start), with pending changes applied.
+    pub fn format_at_caret(&self, doc: &Document) -> Option<(usize, Arc<RunProps>)> {
+        let (a, _) = self.sel.ordered();
+        let p = para(doc, a.block)?;
+        // With a selection, report the first selected character's formatting.
+        let at = if self.sel.is_empty() {
+            a.offset
+        } else {
+            (a.offset + 1).min(p.text.len())
+        };
+        let (mut props, mut raw) = p.run_format_at(at);
+        for e in &self.pending {
+            let (np, nr) = edit_run_props(&props, raw.as_deref(), &doc.w_prefix, e);
+            props = Arc::new(np);
+            raw = nr;
+        }
+        Some((a.block, props))
+    }
+
+    /// Inserts an inline object (e.g. a picture) at the caret, replacing the selection.
+    pub fn insert_object(
+        &mut self,
+        doc: &mut Document,
+        raw: Raw,
+        kind: ObjectKind,
+    ) -> Option<Change> {
+        para(doc, self.sel.focus.block)?;
+        para(doc, self.sel.anchor.block)?;
+        Some(self.edit(doc, self.sel_range(), Kind::Other, |doc, sel| {
+            Self::delete_selection_in(doc, sel);
+            let at = sel.focus;
+            para_mut(doc, at.block).insert_object(at.offset, raw, kind);
+            *sel = Selection::caret(Pos {
+                block: at.block,
+                offset: at.offset + wp_model::OBJECT_LEN as usize,
+            });
         }))
     }
 
@@ -625,6 +763,55 @@ mod tests {
                 block: 1,
                 offset: 1
             }
+        );
+    }
+
+    #[test]
+    fn format_selection_pending_and_undo() {
+        let mut d = doc(&["hello world", "second"]);
+        let mut e = Editor::new();
+        e.sel = Selection {
+            anchor: Pos {
+                block: 0,
+                offset: 6,
+            },
+            focus: Pos {
+                block: 1,
+                offset: 3,
+            },
+        };
+        e.format_runs(&mut d, RunEdit::Bold(true)).unwrap();
+        let bold_at =
+            |d: &Document, b: usize, o: usize| para(d, b).unwrap().run_format_at(o).0.bold;
+        assert_eq!(bold_at(&d, 0, 3), None);
+        assert_eq!(bold_at(&d, 0, 8), Some(true));
+        assert_eq!(bold_at(&d, 1, 2), Some(true));
+        assert_eq!(bold_at(&d, 1, 5), None);
+        e.undo(&mut d).unwrap();
+        assert_eq!(bold_at(&d, 0, 8), None);
+
+        // Pending: Ctrl+I with a caret, then type.
+        e.sel = Selection::caret(Pos {
+            block: 1,
+            offset: 6,
+        });
+        assert!(e.format_runs(&mut d, RunEdit::Italic(true)).is_none());
+        e.insert(&mut d, "X").unwrap();
+        let p = para(&d, 1).unwrap();
+        assert_eq!(p.text, "secondX");
+        assert_eq!(p.run_format_at(7).0.italic, Some(true));
+        assert_eq!(p.run_format_at(3).0.italic, None);
+        assert!(e.pending().is_empty());
+
+        e.sel = Selection::caret(Pos {
+            block: 0,
+            offset: 0,
+        });
+        e.format_paragraphs(&mut d, ParaEdit::Align(wp_model::Align::Center))
+            .unwrap();
+        assert_eq!(
+            para(&d, 0).unwrap().props.align,
+            Some(wp_model::Align::Center)
         );
     }
 

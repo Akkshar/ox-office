@@ -157,6 +157,11 @@ pub fn break_lines(
                     j += 1;
                 }
                 GKind::Text | GKind::Object(_) => {
+                    let object = matches!(gl.kind, GKind::Object(_));
+                    // Inline pictures are break opportunities on both sides.
+                    if object && j > start {
+                        brk = Some(j);
+                    }
                     if x + gl.adv > limit + 0.01 && j > start {
                         let mut b = brk.filter(|&b| b > start).unwrap_or(j);
                         // Don't split a cluster (e.g. a base letter and its combining mark).
@@ -169,6 +174,9 @@ pub fn break_lines(
                     }
                     x += gl.adv;
                     j += 1;
+                    if object {
+                        brk = Some(j);
+                    }
                 }
             }
         }
@@ -238,11 +246,20 @@ fn first_cluster_after(glyphs: &[PGlyph], from: usize, text_len: usize) -> u32 {
 
 /// Line height and baseline from the tallest content and the paragraph's line spacing rule.
 fn line_metrics(plan: &ParaPlan, glyphs: &[PGlyph], fonts: &FontDb) -> (f32, f32) {
+    // Text and inline objects are measured separately: the line-spacing multiple applies to
+    // text only, while a picture just needs to fit above the baseline (as in Word).
     let mut asc: f32 = 0.0;
     let mut desc: f32 = 0.0;
-    let mut any = false;
+    let mut object_h: f32 = 0.0;
+    let mut any_text = false;
     for gl in glyphs {
         if matches!(gl.kind, GKind::LineBreak | GKind::PageBreak) {
+            continue;
+        }
+        if let GKind::Object(si) = gl.kind {
+            if let SegKind::Object { h, .. } = plan.segs[si as usize].kind {
+                object_h = object_h.max(h);
+            }
             continue;
         }
         let st = &plan.styles[gl.style as usize];
@@ -250,29 +267,19 @@ fn line_metrics(plan: &ParaPlan, glyphs: &[PGlyph], fonts: &FontDb) -> (f32, f32
         let lift = -st.shift;
         asc = asc.max(a + lift.max(0.0));
         desc = desc.max(d - lift.min(0.0));
-        if let GKind::Object(si) = gl.kind
-            && let SegKind::Object { h, .. } = plan.segs[si as usize].kind
-        {
-            asc = asc.max(h);
-        }
-        any = true;
+        any_text = true;
     }
-    if !any {
+    if !any_text {
         let st = &plan.styles[plan.mark_style as usize];
         (asc, desc) = ascent_descent(fonts, st.face, st.size);
     }
     let natural = asc + desc;
-    match plan.props.line.unwrap_or(LineSpacing::Auto(1.0)) {
-        LineSpacing::Auto(m) => {
-            let h = natural * m.max(0.06);
-            (h, (h - natural).max(0.0) + asc.min(h))
-        }
-        LineSpacing::Exact(v) => (v, (v - desc).max(0.0)),
-        LineSpacing::AtLeast(v) => {
-            let h = natural.max(v);
-            (h, h - desc)
-        }
-    }
+    let h = match plan.props.line.unwrap_or(LineSpacing::Auto(1.0)) {
+        LineSpacing::Auto(m) => (natural * m.max(0.06)).max(object_h + desc),
+        LineSpacing::Exact(v) => v,
+        LineSpacing::AtLeast(v) => natural.max(v).max(object_h + desc),
+    };
+    (h, (h - desc).max(0.0))
 }
 
 /// x position and effective advance of each glyph of a line (alignment, justification and tab

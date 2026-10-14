@@ -10,6 +10,7 @@
 mod bench;
 mod cpu;
 mod images;
+mod toolbar;
 mod ui_text;
 
 use std::collections::HashMap;
@@ -18,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use muda::accelerator::Accelerator;
-use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use muda::{ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use ox_display::{DisplayPage, GlyphCache};
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use winit::application::ApplicationHandler;
@@ -30,11 +31,15 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{CursorIcon, Window, WindowId};
-use wp_docx::DocxFile;
+use wp_docx::{BUILTIN_STYLES, DocxFile};
 use wp_edit::{Change, Editor, Pos, Selection};
-use wp_layout::{DocPos, Engine};
+use wp_layout::{DocPos, Engine, style};
+use wp_model::{
+    Align, Block, FontName, HIGHLIGHTS, NumFormat, NumRef, ParaEdit, RunEdit, StyleKind, VertAlign,
+};
 
 use images::{ImageCache, Images};
+use toolbar::{Tool, UiFonts};
 use ui_text::UiFont;
 
 #[global_allocator]
@@ -46,6 +51,50 @@ const PAGE_GAP_DIP: f32 = 16.0;
 const STATUS_DIP: f32 = 26.0;
 const BLINK: Duration = Duration::from_millis(530);
 const SELECTION: u32 = 0x3a7bd5;
+const SIZES: &[f32] = &[
+    8.0, 9.0, 10.0, 10.5, 11.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 24.0, 26.0, 28.0, 36.0, 48.0,
+    72.0,
+];
+const COMMON_FONTS: &[&str] = &[
+    "Aptos",
+    "Arial",
+    "Book Antiqua",
+    "Calibri",
+    "Calibri Light",
+    "Cambria",
+    "Candara",
+    "Century Gothic",
+    "Comic Sans MS",
+    "Consolas",
+    "Constantia",
+    "Corbel",
+    "Courier New",
+    "Garamond",
+    "Georgia",
+    "Impact",
+    "Segoe UI",
+    "Tahoma",
+    "Times New Roman",
+    "Trebuchet MS",
+    "Verdana",
+];
+const COLORS: &[(&str, Option<u32>)] = &[
+    ("Automatic", None),
+    ("Black", Some(0x000000)),
+    ("Dark Gray", Some(0x595959)),
+    ("Gray", Some(0x808080)),
+    ("Dark Red", Some(0xC00000)),
+    ("Red", Some(0xFF0000)),
+    ("Orange", Some(0xED7D31)),
+    ("Gold", Some(0xFFC000)),
+    ("Green", Some(0x00B050)),
+    ("Dark Green", Some(0x375623)),
+    ("Light Blue", Some(0x00B0F0)),
+    ("Blue", Some(0x0070C0)),
+    ("Dark Blue", Some(0x002060)),
+    ("Purple", Some(0x7030A0)),
+];
+const LINE_SPACINGS: &[f32] = &[1.0, 1.08, 1.15, 1.5, 2.0, 2.5, 3.0];
 
 enum UserEvent {
     Menu(String),
@@ -64,6 +113,14 @@ fn to_pos(p: DocPos) -> Pos {
     }
 }
 
+/// "heading 1" -> "Heading 1" (Word stores built-in style names in lower case).
+fn style_display_name(name: &str) -> String {
+    let mut c = name.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}
+
 struct App {
     window: Option<Arc<Window>>,
     surface: Option<cpu::CpuSurface>,
@@ -74,7 +131,9 @@ struct App {
     editor: Editor,
     glyphs: GlyphCache,
     images: ImageCache,
-    ui: UiFont,
+    ui: UiFonts,
+    buttons: Vec<toolbar::Button>,
+    hover_tool: Option<Tool>,
     page_cache: HashMap<usize, Arc<DisplayPage>>,
     /// Top of each page in document pixels (at the current zoom).
     page_tops: Vec<f32>,
@@ -96,7 +155,11 @@ struct App {
 
 impl App {
     fn new(mut engine: Engine, file: DocxFile, path: Option<PathBuf>) -> Self {
-        let ui = UiFont::new(&mut engine.fonts);
+        let ui = UiFonts {
+            regular: UiFont::new(&mut engine.fonts),
+            bold: UiFont::styled(&mut engine.fonts, true, false),
+            italic: UiFont::styled(&mut engine.fonts, false, true),
+        };
         let mut app = App {
             window: None,
             surface: None,
@@ -108,6 +171,8 @@ impl App {
             glyphs: GlyphCache::default(),
             images: ImageCache::default(),
             ui,
+            buttons: Vec::new(),
+            hover_tool: None,
             page_cache: HashMap::new(),
             page_tops: Vec::new(),
             doc_height: 0.0,
@@ -142,9 +207,18 @@ impl App {
         96.0 / 72.0 * self.scale() * self.zoom
     }
 
+    /// Height of the toolbar (the document view starts below it).
+    fn top(&self) -> f32 {
+        toolbar::HEIGHT_DIP * self.scale()
+    }
+
+    /// Width and height of the document view.
     fn view_size(&self) -> (f32, f32) {
         let (w, h) = self.surface.as_ref().map_or((1, 1), |s| s.size());
-        (w as f32, (h as f32 - STATUS_DIP * self.scale()).max(1.0))
+        (
+            w as f32,
+            (h as f32 - self.top() - STATUS_DIP * self.scale()).max(1.0),
+        )
     }
 
     fn update_geometry(&mut self) {
@@ -157,12 +231,18 @@ impl App {
             y += self.engine.page_size(i).1 * ppt + gap;
         }
         self.doc_height = y;
+        self.buttons = toolbar::layout(self.scale());
         self.clamp_scroll();
     }
 
     fn page_left(&self, page: usize) -> f32 {
         let pw = self.engine.page_size(page).0 * self.ppt();
         ((self.view_size().0 - pw) / 2.0).max(PAGE_GAP_DIP * self.scale())
+    }
+
+    /// Screen y of a page's top edge.
+    fn page_screen_top(&self, page: usize) -> f32 {
+        self.top() + self.page_tops.get(page).copied().unwrap_or(0.0) - self.scroll
     }
 
     fn clamp_scroll(&mut self) {
@@ -175,7 +255,7 @@ impl App {
         if self.page_tops.is_empty() {
             return None;
         }
-        let doc_y = y + self.scroll;
+        let doc_y = y - self.top() + self.scroll;
         let i = self
             .page_tops
             .partition_point(|&t| t <= doc_y)
@@ -272,11 +352,64 @@ impl App {
         self.clamp_scroll();
         if let Some(w) = &self.window {
             let x = self.page_left(c.page) + c.x * ppt;
-            let y = top + c.y * ppt - self.scroll;
+            let y = self.page_screen_top(c.page) + c.y * ppt;
             w.set_ime_cursor_area(
                 PhysicalPosition::new(x as f64, y.max(0.0) as f64),
                 PhysicalSize::new(2.0, (c.h * ppt) as f64),
             );
+        }
+    }
+
+    /// Effective formatting at the caret, for the toolbar.
+    fn toolbar_state(&self) -> toolbar::State {
+        let doc = &self.file.doc;
+        let Some((block, direct)) = self.editor.format_at_caret(doc) else {
+            return Default::default();
+        };
+        let Some(Block::Para(p)) = doc.body.get(block) else {
+            return Default::default();
+        };
+        let pp = style::para_props(doc, &p.props, None);
+        let base = style::para_run_base(doc, pp.style.as_deref(), None);
+        let r = style::run_props(doc, &base, &direct);
+        let font = match &r.font_ascii {
+            Some(FontName::Name(n)) => n.clone(),
+            Some(FontName::Theme(t)) => doc.theme.resolve(*t).unwrap_or("Calibri").to_owned(),
+            None => doc
+                .theme
+                .minor_latin
+                .clone()
+                .unwrap_or_else(|| "Calibri".to_owned()),
+        };
+        let style = pp
+            .style
+            .as_deref()
+            .map(|id| {
+                doc.styles
+                    .styles
+                    .get(id)
+                    .map_or_else(|| id.to_owned(), |s| style_display_name(&s.name))
+            })
+            .unwrap_or_else(|| "Normal".to_owned());
+        let list = pp
+            .numbering
+            .flatten()
+            .and_then(|n| doc.numbering.level(n))
+            .map(|l| l.format == NumFormat::Bullet);
+        toolbar::State {
+            style,
+            font,
+            size: r.size_pt.unwrap_or(10.0),
+            bold: r.bold.unwrap_or(false),
+            italic: r.italic.unwrap_or(false),
+            underline: r.underline.unwrap_or(false),
+            strike: r.strike.unwrap_or(false),
+            superscript: r.vert_align == Some(VertAlign::Superscript),
+            subscript: r.vert_align == Some(VertAlign::Subscript),
+            color: r.color.flatten().unwrap_or(0),
+            align: pp.align,
+            bullets: list == Some(true),
+            numbering: list == Some(false),
         }
     }
 
@@ -448,6 +581,47 @@ impl App {
         self.redraw();
     }
 
+    fn insert_picture(&mut self) {
+        let mut d = FileDialog::new()
+            .set_title("Insert Picture")
+            .add_filter("Pictures", &["png", "jpg", "jpeg", "gif", "bmp"]);
+        if let Some(w) = &self.window {
+            d = d.set_parent(&**w);
+        }
+        let Some(path) = d.pick_file() else { return };
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                return self.error(
+                    "Couldn't insert picture",
+                    format!("{}\n\n{e}", path.display()),
+                );
+            }
+        };
+        let block = self.editor.sel.focus.block;
+        let width = wp_layout::page::block_sections(&self.file.doc)
+            .get(block)
+            .map_or(self.file.doc.final_section.content_width(), |s| {
+                s.1.content_width()
+            });
+        match self.file.add_picture(bytes, &ext, width) {
+            Ok((xml, kind)) => {
+                let c = self
+                    .editor
+                    .insert_object(&mut self.file.doc, Arc::from(xml), kind);
+                self.apply(c);
+            }
+            Err(e) => self.error(
+                "Couldn't insert picture",
+                format!("{}\n\n{e}", path.display()),
+            ),
+        }
+    }
+
     fn about(&self) {
         let mut d = MessageDialog::new().set_title("About ox-office").set_description(format!(
             "ox-office {}\n\nA fast, native .docx editor written in Rust.\nUnchanged parts of your documents are saved byte-for-byte.",
@@ -459,52 +633,306 @@ impl App {
         d.show();
     }
 
+    // ------------------------------------------------------------ formatting
+
+    fn run_edit(&mut self, e: RunEdit) {
+        let c = self.editor.format_runs(&mut self.file.doc, e);
+        self.apply(c);
+    }
+
+    fn para_edit(&mut self, e: ParaEdit) {
+        let c = self.editor.format_paragraphs(&mut self.file.doc, e);
+        self.apply(c);
+    }
+
+    fn set_style(&mut self, id: &str) {
+        if self.file.ensure_style(id) {
+            self.para_edit(ParaEdit::Style(id.to_owned()));
+        } else {
+            self.flash(format!("Style {id} isn't available in this document"));
+        }
+    }
+
+    fn toggle_list(&mut self, bullet: bool) {
+        let st = self.toolbar_state();
+        let on = if bullet { st.bullets } else { st.numbering };
+        let edit = if on {
+            ParaEdit::Numbering(None)
+        } else {
+            ParaEdit::Numbering(Some(self.file.ensure_list(bullet)))
+        };
+        self.para_edit(edit);
+    }
+
+    fn indent(&mut self, more: bool) {
+        let c = self.editor.format_each_paragraph(&mut self.file.doc, |p| {
+            Some(match p.props.numbering {
+                // In a list, indenting changes the list level (as in Word).
+                Some(Some(n)) => {
+                    let level = if more {
+                        (n.level + 1).min(8)
+                    } else {
+                        n.level.saturating_sub(1)
+                    };
+                    ParaEdit::Numbering(Some(NumRef {
+                        num_id: n.num_id,
+                        level,
+                    }))
+                }
+                _ => {
+                    let cur = p.props.ind_left.unwrap_or(0.0);
+                    ParaEdit::IndentLeft(if more {
+                        cur + 36.0
+                    } else {
+                        (cur - 36.0).max(0.0)
+                    })
+                }
+            })
+        });
+        self.apply(c);
+    }
+
+    fn step_size(&mut self, up: bool) {
+        let cur = self.toolbar_state().size;
+        let next = if up {
+            SIZES
+                .iter()
+                .copied()
+                .find(|&s| s > cur + 0.01)
+                .unwrap_or(cur + 2.0)
+        } else {
+            SIZES
+                .iter()
+                .rev()
+                .copied()
+                .find(|&s| s < cur - 0.01)
+                .unwrap_or((cur - 1.0).max(1.0))
+        };
+        self.run_edit(RunEdit::Size(next));
+    }
+
+    /// Shows a dropdown under a toolbar button.
+    fn popup(&self, tool: Tool) {
+        let menu = Submenu::new("", true);
+        let item = |id: String, text: &str| MenuItem::with_id(id, text, true, None);
+        match tool {
+            Tool::Style => {
+                for (id, name) in BUILTIN_STYLES {
+                    let _ = menu.append(&item(format!("style:{id}"), name));
+                }
+                let mut others: Vec<(String, String)> = self
+                    .file
+                    .doc
+                    .styles
+                    .styles
+                    .values()
+                    .filter(|s| {
+                        s.kind == StyleKind::Paragraph
+                            && !BUILTIN_STYLES.iter().any(|(id, _)| *id == s.id)
+                    })
+                    .map(|s| (s.id.clone(), style_display_name(&s.name)))
+                    .collect();
+                if !others.is_empty() {
+                    others.sort_by(|a, b| a.1.cmp(&b.1));
+                    let more = Submenu::new("More styles", true);
+                    for (id, name) in others.iter().take(60) {
+                        let _ = more.append(&item(format!("style:{id}"), name));
+                    }
+                    let _ = menu.append(&PredefinedMenuItem::separator());
+                    let _ = menu.append(&more);
+                }
+            }
+            Tool::Font => {
+                for f in COMMON_FONTS {
+                    if self.engine.fonts.has_family(f) {
+                        let _ = menu.append(&item(format!("font:{f}"), f));
+                    }
+                }
+                let all = Submenu::new("All fonts", true);
+                for f in self.engine.fonts.family_names() {
+                    let _ = all.append(&item(format!("font:{f}"), &f));
+                }
+                let _ = menu.append(&PredefinedMenuItem::separator());
+                let _ = menu.append(&all);
+            }
+            Tool::Size => {
+                for s in SIZES {
+                    let _ = menu.append(&item(format!("size:{s}"), &s.to_string()));
+                }
+            }
+            Tool::Color => {
+                for (name, c) in COLORS {
+                    let id =
+                        c.map_or_else(|| "color:auto".to_owned(), |c| format!("color:{c:06X}"));
+                    let _ = menu.append(&item(id, name));
+                }
+            }
+            Tool::Highlight => {
+                let _ = menu.append(&item("hl:none".into(), "No colour"));
+                for (name, _) in HIGHLIGHTS
+                    .iter()
+                    .filter(|(n, _)| *n != "black" && *n != "white")
+                {
+                    let _ = menu.append(&item(format!("hl:{name}"), &style_display_name(name)));
+                }
+            }
+            Tool::LineSpacing => {
+                for s in LINE_SPACINGS {
+                    let _ = menu.append(&item(format!("ls:{s}"), &format!("{s}")));
+                }
+            }
+            _ => return,
+        }
+        let (Some(window), Some(b)) = (&self.window, self.buttons.iter().find(|b| b.tool == tool))
+        else {
+            return;
+        };
+        #[cfg(windows)]
+        {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(h) = window.window_handle()
+                && let RawWindowHandle::Win32(h) = h.as_raw()
+            {
+                let pos = muda::dpi::PhysicalPosition::new(b.x as f64, self.top() as f64);
+                // SAFETY: the HWND is our live window; the menu runs modally and returns.
+                unsafe {
+                    menu.show_context_menu_for_hwnd(h.hwnd.get(), Some(pos.into()));
+                }
+            }
+        }
+    }
+
+    fn tool_clicked(&mut self, tool: Tool, event_loop: &ActiveEventLoop) {
+        let cmd = match tool {
+            Tool::Style
+            | Tool::Font
+            | Tool::Size
+            | Tool::Color
+            | Tool::Highlight
+            | Tool::LineSpacing => {
+                return self.popup(tool);
+            }
+            Tool::Grow => "grow",
+            Tool::Shrink => "shrink",
+            Tool::Bold => "bold",
+            Tool::Italic => "italic",
+            Tool::Underline => "underline",
+            Tool::Strike => "strike",
+            Tool::Superscript => "superscript",
+            Tool::Subscript => "subscript",
+            Tool::AlignLeft => "align_left",
+            Tool::AlignCenter => "align_center",
+            Tool::AlignRight => "align_right",
+            Tool::Justify => "justify",
+            Tool::Bullets => "bullets",
+            Tool::Numbering => "numbering",
+            Tool::IndentLess => "indent_less",
+            Tool::IndentMore => "indent_more",
+            Tool::Picture => "insert_picture",
+            Tool::Clear => "clear_format",
+        };
+        self.command(cmd, event_loop);
+    }
+
     // ------------------------------------------------------------ commands
 
     fn command(&mut self, id: &str, event_loop: &ActiveEventLoop) {
-        match id {
-            "new" => self.new_document(),
-            "open" => self.open_dialog(),
-            "save" => {
-                self.save(false);
-            }
-            "save_as" => {
-                self.save(true);
-            }
-            "export_pdf" => self.export_pdf(),
-            "exit" => {
-                if self.confirm_discard() {
-                    event_loop.exit();
+        let st = self.toolbar_state();
+        if let Some((kind, value)) = id.split_once(':') {
+            match kind {
+                "style" => self.set_style(value),
+                "font" => self.run_edit(RunEdit::Font(value.to_owned())),
+                "size" => {
+                    if let Ok(s) = value.parse() {
+                        self.run_edit(RunEdit::Size(s));
+                    }
                 }
+                "color" => self.run_edit(RunEdit::Color(u32::from_str_radix(value, 16).ok())),
+                "hl" => self.run_edit(RunEdit::Highlight(
+                    (value != "none").then(|| value.to_owned()),
+                )),
+                "ls" => {
+                    if let Ok(s) = value.parse() {
+                        self.para_edit(ParaEdit::LineSpacing(s));
+                    }
+                }
+                _ => {}
             }
-            "undo" => {
-                let c = self.editor.undo(&mut self.file.doc);
-                self.apply(c);
-            }
-            "redo" => {
-                let c = self.editor.redo(&mut self.file.doc);
-                self.apply(c);
-            }
-            "cut" => {
-                self.copy();
-                if !self.editor.sel.is_empty() {
-                    let c = self.editor.delete(&mut self.file.doc, false);
+        } else {
+            match id {
+                "new" => self.new_document(),
+                "open" => self.open_dialog(),
+                "save" => {
+                    self.save(false);
+                }
+                "save_as" => {
+                    self.save(true);
+                }
+                "export_pdf" => self.export_pdf(),
+                "exit" => {
+                    if self.confirm_discard() {
+                        event_loop.exit();
+                    }
+                }
+                "undo" => {
+                    let c = self.editor.undo(&mut self.file.doc);
                     self.apply(c);
                 }
-            }
-            "copy" => self.copy(),
-            "paste" => {
-                if let Some(text) = self.clipboard.as_mut().and_then(|c| c.get_text().ok()) {
-                    let c = self.editor.insert(&mut self.file.doc, &text);
+                "redo" => {
+                    let c = self.editor.redo(&mut self.file.doc);
                     self.apply(c);
                 }
+                "cut" => {
+                    self.copy();
+                    if !self.editor.sel.is_empty() {
+                        let c = self.editor.delete(&mut self.file.doc, false);
+                        self.apply(c);
+                    }
+                }
+                "copy" => self.copy(),
+                "paste" => {
+                    if let Some(text) = self.clipboard.as_mut().and_then(|c| c.get_text().ok()) {
+                        let c = self.editor.insert(&mut self.file.doc, &text);
+                        self.apply(c);
+                    }
+                }
+                "select_all" => self.editor.select_all(&self.file.doc),
+                "zoom_in" => self.set_zoom(self.zoom * 1.1),
+                "zoom_out" => self.set_zoom(self.zoom / 1.1),
+                "zoom_reset" => self.set_zoom(1.0),
+                "about" => self.about(),
+                "bold" => self.run_edit(RunEdit::Bold(!st.bold)),
+                "italic" => self.run_edit(RunEdit::Italic(!st.italic)),
+                "underline" => self.run_edit(RunEdit::Underline(!st.underline)),
+                "strike" => self.run_edit(RunEdit::Strike(!st.strike)),
+                "superscript" => self.run_edit(RunEdit::VertAlign(if st.superscript {
+                    VertAlign::Baseline
+                } else {
+                    VertAlign::Superscript
+                })),
+                "subscript" => self.run_edit(RunEdit::VertAlign(if st.subscript {
+                    VertAlign::Baseline
+                } else {
+                    VertAlign::Subscript
+                })),
+                "grow" => self.step_size(true),
+                "shrink" => self.step_size(false),
+                "clear_format" => self.run_edit(RunEdit::Clear),
+                "align_left" => self.para_edit(ParaEdit::Align(Align::Left)),
+                "align_center" => self.para_edit(ParaEdit::Align(Align::Center)),
+                "align_right" => self.para_edit(ParaEdit::Align(Align::Right)),
+                "justify" => self.para_edit(ParaEdit::Align(Align::Justify)),
+                "bullets" => self.toggle_list(true),
+                "numbering" => self.toggle_list(false),
+                "indent_more" => self.indent(true),
+                "indent_less" => self.indent(false),
+                "insert_picture" => self.insert_picture(),
+                "page_break" => {
+                    let c = self.editor.insert(&mut self.file.doc, "\u{c}");
+                    self.apply(c);
+                }
+                _ => {}
             }
-            "select_all" => self.editor.select_all(&self.file.doc),
-            "zoom_in" => self.set_zoom(self.zoom * 1.1),
-            "zoom_out" => self.set_zoom(self.zoom / 1.1),
-            "zoom_reset" => self.set_zoom(1.0),
-            "about" => self.about(),
-            _ => {}
         }
         self.show_caret();
         self.update_title();
@@ -537,6 +965,7 @@ impl App {
     }
 
     fn move_to(&mut self, to: Pos, extend: bool) {
+        self.editor.clear_pending();
         if extend {
             self.editor.sel.focus = to;
         } else {
@@ -613,19 +1042,18 @@ impl App {
                         } else {
                             -0.9
                         };
-                    if let Some(c) = self.engine.caret(&self.file.doc, to_doc(focus))
-                        && let Some(&top) = self.page_tops.get(c.page)
-                    {
+                    if let Some(c) = self.engine.caret(&self.file.doc, to_doc(focus)) {
                         let ppt = self.ppt();
                         let (sx, sy) = (
                             self.page_left(c.page) + c.x * ppt,
-                            top + c.y * ppt - self.scroll,
+                            self.page_screen_top(c.page) + c.y * ppt,
                         );
                         self.scroll += dy;
                         self.clamp_scroll();
                         if let Some((pg, x, y)) = self.screen_to_page(sx, sy)
                             && let Some(p) = self.engine.hit(&self.file.doc, pg, x, y)
                         {
+                            self.editor.clear_pending();
                             if shift {
                                 self.editor.sel.focus = to_pos(p);
                             } else {
@@ -642,6 +1070,7 @@ impl App {
                     let c = self.editor.delete(&mut self.file.doc, fwd);
                     self.apply(c);
                 }
+                NamedKey::Enter if ctrl => self.command("page_break", event_loop),
                 NamedKey::Enter => {
                     let c = if shift {
                         self.editor.insert(&mut self.file.doc, "\u{b}")
@@ -655,19 +1084,40 @@ impl App {
                     self.apply(c);
                 }
                 NamedKey::Escape => self.editor.sel = Selection::caret(focus),
-                NamedKey::Space if !ctrl => {
+                NamedKey::Space if ctrl => self.command("clear_format", event_loop),
+                NamedKey::Space => {
                     let c = self.editor.insert(&mut self.file.doc, " ");
                     self.apply(c);
                 }
                 _ => {}
             },
-            Key::Character(ch) if ctrl && !alt => {
+            Key::Character(ch) if ctrl && alt => {
+                let cmd = match ch.as_str() {
+                    "1" => "style:Heading1",
+                    "2" => "style:Heading2",
+                    "3" => "style:Heading3",
+                    _ => "",
+                };
+                if cmd.is_empty() {
+                    // AltGr (Ctrl+Alt) produces characters on many keyboard layouts.
+                    if let Some(text) = &event.text
+                        && !text.chars().any(char::is_control)
+                    {
+                        let c = self.editor.insert(&mut self.file.doc, text);
+                        self.apply(c);
+                    }
+                } else {
+                    self.command(cmd, event_loop);
+                }
+            }
+            Key::Character(ch) if ctrl => {
                 let cmd = match ch.to_lowercase().as_str() {
                     "n" => "new",
                     "o" => "open",
                     "s" if shift => "save_as",
                     "s" => "save",
-                    "e" => "export_pdf",
+                    "e" if shift => "export_pdf",
+                    "e" => "align_center",
                     "z" if shift => "redo",
                     "z" => "undo",
                     "y" => "redo",
@@ -675,6 +1125,15 @@ impl App {
                     "c" => "copy",
                     "v" => "paste",
                     "a" => "select_all",
+                    "b" => "bold",
+                    "i" => "italic",
+                    "u" => "underline",
+                    "l" if shift => "bullets",
+                    "l" => "align_left",
+                    "r" => "align_right",
+                    "j" => "justify",
+                    "]" => "grow",
+                    "[" => "shrink",
                     "=" | "+" => "zoom_in",
                     "-" => "zoom_out",
                     "0" => "zoom_reset",
@@ -684,7 +1143,7 @@ impl App {
             }
             _ => {
                 if let Some(text) = &event.text
-                    && (!ctrl || alt)
+                    && !ctrl
                     && !text.chars().any(char::is_control)
                 {
                     let c = self.editor.insert(&mut self.file.doc, text);
@@ -700,9 +1159,15 @@ impl App {
         self.redraw();
     }
 
-    fn click(&mut self) {
+    fn click(&mut self, event_loop: &ActiveEventLoop) {
         let (x, y) = (self.cursor.x as f32, self.cursor.y as f32);
-        if y > self.view_size().1 {
+        if y < self.top() {
+            if let Some(tool) = toolbar::hit(&self.buttons, x, y, self.scale()) {
+                self.tool_clicked(tool, event_loop);
+            }
+            return;
+        }
+        if y > self.top() + self.view_size().1 {
             return;
         }
         let Some((page, px, py)) = self.screen_to_page(x, y) else {
@@ -723,6 +1188,7 @@ impl App {
             _ => 1,
         };
         self.last_click = Some((now, self.cursor, count));
+        self.editor.clear_pending();
         match count {
             1 if self.modifiers.shift_key() => self.editor.sel.focus = pos,
             1 => self.editor.sel = Selection::caret(pos),
@@ -737,14 +1203,14 @@ impl App {
 
     fn drag(&mut self) {
         let (x, mut y) = (self.cursor.x as f32, self.cursor.y as f32);
-        let view_h = self.view_size().1;
+        let (top, view_h) = (self.top(), self.view_size().1);
         // Auto-scroll when dragging past the edges.
-        if y < 0.0 {
-            self.scroll += y;
-            y = 0.0;
-        } else if y > view_h {
-            self.scroll += y - view_h;
-            y = view_h;
+        if y < top {
+            self.scroll += y - top;
+            y = top;
+        } else if y > top + view_h {
+            self.scroll += y - top - view_h;
+            y = top + view_h;
         }
         self.clamp_scroll();
         if let Some((page, px, py)) = self.screen_to_page(x, y)
@@ -769,6 +1235,7 @@ impl App {
         }
         let scale = self.scale();
         let ppt = self.ppt();
+        let top_px = self.top();
         let (view_w, view_h) = self.view_size();
         let n = self.engine.page_count();
 
@@ -779,12 +1246,12 @@ impl App {
             .saturating_sub(1);
         let mut visible = Vec::new();
         for i in first..n {
-            let top = self.page_tops[i] - self.scroll;
-            if top > view_h {
+            let top = self.page_screen_top(i);
+            if top > top_px + view_h {
                 break;
             }
             let (pw, ph) = self.engine.page_size(i);
-            if top + ph * ppt < 0.0 {
+            if top + ph * ppt < top_px {
                 continue;
             }
             let dp = match self.page_cache.get(&i) {
@@ -822,6 +1289,7 @@ impl App {
         let caret_rect = caret
             .filter(|_| self.editor.sel.is_empty() && self.caret_on)
             .and_then(|c| geo(c.page).map(|(l, t)| (l + c.x * ppt, t + c.y * ppt, c.h * ppt)));
+        let tb_state = self.toolbar_state();
 
         // Status bar text.
         let page_no = caret.map_or(first + 1, |c| c.page + 1);
@@ -837,9 +1305,10 @@ impl App {
             self.words,
             if self.words == 1 { "" } else { "s" }
         );
-        let right_text = match &self.status {
-            Some((msg, _)) => format!("{msg}    {:.0}%", self.zoom * 100.0),
-            None => format!("{:.0}%", self.zoom * 100.0),
+        let right_text = match (&self.status, self.hover_tool) {
+            (_, Some(t)) => format!("{}    {:.0}%", toolbar::tooltip(t), self.zoom * 100.0),
+            (Some((msg, _)), None) => format!("{msg}    {:.0}%", self.zoom * 100.0),
+            (None, None) => format!("{:.0}%", self.zoom * 100.0),
         };
 
         let App {
@@ -849,6 +1318,8 @@ impl App {
             images,
             file,
             ui,
+            buttons,
+            hover_tool,
             ..
         } = self;
         let surface = surface.as_mut().unwrap();
@@ -869,13 +1340,25 @@ impl App {
             if let Some((x, y, h)) = caret_rect {
                 canvas.fill_rect(x, y, (1.5 * scale).round().max(1.0), h, 0x000000);
             }
+            // Chrome is drawn last so pages scroll underneath it.
+            toolbar::draw(
+                canvas,
+                &engine.fonts,
+                glyphs,
+                ui,
+                buttons,
+                &tb_state,
+                *hover_tool,
+                view_w,
+                scale,
+            );
             let status_h = STATUS_DIP * scale;
             let sy = canvas.height as f32 - status_h;
             canvas.fill_rect(0.0, sy, view_w, status_h, 0xf3f3f3);
             canvas.fill_rect(0.0, sy, view_w, 1.0, 0xd6d6d6);
             let size = 12.0 * scale;
             let base = sy + status_h / 2.0 + size * 0.35;
-            ui.draw(
+            ui.regular.draw(
                 canvas,
                 &engine.fonts,
                 glyphs,
@@ -885,8 +1368,8 @@ impl App {
                 size,
                 0x444444,
             );
-            let rw = ui.measure(&right_text, size);
-            ui.draw(
+            let rw = ui.regular.measure(&right_text, size);
+            ui.regular.draw(
                 canvas,
                 &engine.fonts,
                 glyphs,
@@ -915,26 +1398,31 @@ fn build_menu() -> Menu {
             accel.and_then(|a| a.parse::<Accelerator>().ok()),
         )
     };
+    let sep = PredefinedMenuItem::separator;
     let file = Submenu::new("&File", true);
     let _ = file.append_items(&[
         &item("new", "&New", Some("CmdOrCtrl+N")),
         &item("open", "&Open\u{2026}", Some("CmdOrCtrl+O")),
         &item("save", "&Save", Some("CmdOrCtrl+S")),
         &item("save_as", "Save &As\u{2026}", Some("CmdOrCtrl+Shift+S")),
-        &PredefinedMenuItem::separator(),
-        &item("export_pdf", "&Export as PDF\u{2026}", Some("CmdOrCtrl+E")),
-        &PredefinedMenuItem::separator(),
+        &sep(),
+        &item(
+            "export_pdf",
+            "&Export as PDF\u{2026}",
+            Some("CmdOrCtrl+Shift+E"),
+        ),
+        &sep(),
         &item("exit", "E&xit", None),
     ]);
     let edit = Submenu::new("&Edit", true);
     let _ = edit.append_items(&[
         &item("undo", "&Undo", Some("CmdOrCtrl+Z")),
         &item("redo", "&Redo", Some("CmdOrCtrl+Y")),
-        &PredefinedMenuItem::separator(),
+        &sep(),
         &item("cut", "Cu&t", Some("CmdOrCtrl+X")),
         &item("copy", "&Copy", Some("CmdOrCtrl+C")),
         &item("paste", "&Paste", Some("CmdOrCtrl+V")),
-        &PredefinedMenuItem::separator(),
+        &sep(),
         &item("select_all", "Select &All", Some("CmdOrCtrl+A")),
     ]);
     let view = Submenu::new("&View", true);
@@ -943,10 +1431,49 @@ fn build_menu() -> Menu {
         &item("zoom_out", "Zoom &Out", Some("CmdOrCtrl+-")),
         &item("zoom_reset", "&Actual Size", Some("CmdOrCtrl+0")),
     ]);
+    let insert = Submenu::new("&Insert", true);
+    let _ = insert.append_items(&[
+        &item("insert_picture", "&Picture\u{2026}", None),
+        &item("page_break", "Page &Break", Some("CmdOrCtrl+Enter")),
+    ]);
+    let styles = Submenu::new("&Style", true);
+    for (i, (id, name)) in BUILTIN_STYLES.iter().enumerate() {
+        let accel = match i {
+            3 => Some("CmdOrCtrl+Alt+1"),
+            4 => Some("CmdOrCtrl+Alt+2"),
+            5 => Some("CmdOrCtrl+Alt+3"),
+            _ => None,
+        };
+        let _ = styles.append(&item(&format!("style:{id}"), name, accel));
+    }
+    let format = Submenu::new("F&ormat", true);
+    let _ = format.append_items(&[
+        &item("bold", "&Bold", Some("CmdOrCtrl+B")),
+        &item("italic", "&Italic", Some("CmdOrCtrl+I")),
+        &item("underline", "&Underline", Some("CmdOrCtrl+U")),
+        &item("strike", "Stri&kethrough", None),
+        &item("superscript", "Su&perscript", None),
+        &item("subscript", "Subs&cript", None),
+        &item("grow", "&Grow Font", Some("CmdOrCtrl+]")),
+        &item("shrink", "S&hrink Font", Some("CmdOrCtrl+[")),
+        &item("clear_format", "Clear &Formatting", Some("CmdOrCtrl+Space")),
+        &sep(),
+        &item("align_left", "Align &Left", Some("CmdOrCtrl+L")),
+        &item("align_center", "C&enter", Some("CmdOrCtrl+E")),
+        &item("align_right", "Align &Right", Some("CmdOrCtrl+R")),
+        &item("justify", "&Justify", Some("CmdOrCtrl+J")),
+        &sep(),
+        &item("bullets", "B&ullets", Some("CmdOrCtrl+Shift+L")),
+        &item("numbering", "&Numbering", None),
+        &item("indent_more", "Increase In&dent", None),
+        &item("indent_less", "Decrease Inden&t", None),
+        &sep(),
+        &styles,
+    ]);
     let help = Submenu::new("&Help", true);
     let _ = help.append_items(&[&item("about", "&About ox-office", None)]);
     let menu = Menu::new();
-    let _ = menu.append_items(&[&file, &edit, &view, &help]);
+    let _ = menu.append_items(&[&file, &edit, &view, &insert, &format, &help]);
     menu
 }
 
@@ -1049,16 +1576,32 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = position;
+                let (x, y) = (position.x as f32, position.y as f32);
+                let in_toolbar = y < self.top();
+                let hover = if in_toolbar {
+                    toolbar::hit(&self.buttons, x, y, self.scale())
+                } else {
+                    None
+                };
+                if hover != self.hover_tool {
+                    self.hover_tool = hover;
+                    self.redraw();
+                }
                 if let Some(w) = &self.window {
-                    let over_status = position.y as f32 > self.view_size().1;
-                    w.set_cursor(if over_status {
-                        CursorIcon::Default
-                    } else {
+                    let in_doc = !in_toolbar && y <= self.top() + self.view_size().1;
+                    w.set_cursor(if in_doc {
                         CursorIcon::Text
+                    } else {
+                        CursorIcon::Default
                     });
                 }
                 if self.dragging {
                     self.drag();
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if self.hover_tool.take().is_some() {
+                    self.redraw();
                 }
             }
             WindowEvent::MouseInput {
@@ -1066,7 +1609,7 @@ impl ApplicationHandler<UserEvent> for App {
                 button: MouseButton::Left,
                 ..
             } => match state {
-                ElementState::Pressed => self.click(),
+                ElementState::Pressed => self.click(event_loop),
                 ElementState::Released => self.dragging = false,
             },
             WindowEvent::MouseWheel { delta, .. } => {
