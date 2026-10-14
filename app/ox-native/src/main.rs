@@ -10,6 +10,7 @@
 mod bench;
 mod cpu;
 mod images;
+mod prompt;
 mod toolbar;
 mod ui_text;
 
@@ -24,9 +25,7 @@ use ox_display::{DisplayPage, GlyphCache};
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{
-    ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent,
-};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
@@ -100,6 +99,18 @@ enum UserEvent {
     Menu(String),
 }
 
+/// Find text, match-case flag, document version and the matches found.
+type FindCache = (String, bool, u64, Vec<(Pos, Pos)>);
+
+/// A key press, independent of winit's event type (so automation can send keys too).
+#[derive(Debug, Clone)]
+pub struct KeyInput {
+    /// The key without modifiers applied (modifiers come from `App::modifiers`).
+    pub key: Key,
+    /// Text the key produces, if any.
+    pub text: Option<String>,
+}
+
 fn to_doc(p: Pos) -> DocPos {
     DocPos {
         block: p.block,
@@ -151,6 +162,11 @@ struct App {
     caret_on: bool,
     next_blink: Instant,
     status: Option<(String, Instant)>,
+    /// The input bar (find, replace, link address, comment), when open.
+    prompt: Option<prompt::Prompt>,
+    /// Bumped on every document change; keys the find-match cache.
+    doc_version: u64,
+    find_cache: Option<FindCache>,
     clipboard: Option<arboard::Clipboard>,
     first_frame_done: bool,
 }
@@ -189,6 +205,9 @@ impl App {
             caret_on: true,
             next_blink: Instant::now() + BLINK,
             status: None,
+            prompt: None,
+            doc_version: 0,
+            find_cache: None,
             clipboard: arboard::Clipboard::new().ok(),
             first_frame_done: false,
         };
@@ -211,7 +230,12 @@ impl App {
 
     /// Height of the toolbar (the document view starts below it).
     fn top(&self) -> f32 {
-        toolbar::HEIGHT_DIP * self.scale()
+        let bar = if self.prompt.is_some() {
+            prompt::HEIGHT_DIP
+        } else {
+            0.0
+        };
+        (toolbar::HEIGHT_DIP + bar) * self.scale()
     }
 
     /// Width and height of the document view.
@@ -286,6 +310,7 @@ impl App {
 
     fn apply(&mut self, change: Option<Change>) {
         let Some(c) = change else { return };
+        self.doc_version += 1;
         self.engine
             .splice(&self.file.doc, c.start, c.old_len, c.new_len);
         self.page_cache.clear();
@@ -978,6 +1003,20 @@ impl App {
                     let c = self.editor.insert(&mut self.file.doc, "\u{c}");
                     self.apply(c);
                 }
+                "find" => self.open_prompt(prompt::Kind::Find),
+                "replace" => self.open_prompt(prompt::Kind::Replace),
+                "find_next" => self.find_step(false),
+                "find_prev" => self.find_step(true),
+                "hyperlink" => self.open_prompt(prompt::Kind::Hyperlink),
+                "comment" => {
+                    if self.editor.sel.is_empty() {
+                        let w = Editor::word_at(&self.file.doc, self.editor.sel.focus);
+                        if !w.is_empty() {
+                            self.editor.sel = w;
+                        }
+                    }
+                    self.open_prompt(prompt::Kind::Comment)
+                }
                 "row_above" => self.table_op(TableOp::RowAbove),
                 "row_below" => self.table_op(TableOp::RowBelow),
                 "col_left" => self.table_op(TableOp::ColumnLeft),
@@ -991,6 +1030,240 @@ impl App {
         self.show_caret();
         self.update_title();
         self.redraw();
+    }
+
+    // ------------------------------------------------------------ input bar
+
+    fn open_prompt(&mut self, kind: prompt::Kind) {
+        // Prefill find/replace with a single-line selection.
+        let initial = if matches!(kind, prompt::Kind::Find | prompt::Kind::Replace)
+            && !self.editor.sel.is_empty()
+        {
+            let t = self.editor.selected_text(&self.file.doc);
+            if t.contains('\n') { String::new() } else { t }
+        } else if let Some(p) = &self.prompt
+            && matches!(kind, prompt::Kind::Find | prompt::Kind::Replace)
+        {
+            p.text(0).to_owned()
+        } else {
+            String::new()
+        };
+        let mut p = prompt::Prompt::new(kind, initial);
+        if kind == prompt::Kind::Hyperlink {
+            p.fields[0].text = self.link_at_caret().unwrap_or_default();
+            p.end();
+        }
+        self.prompt = Some(p);
+        self.update_geometry();
+        self.update_find_status();
+    }
+
+    fn close_prompt(&mut self) {
+        self.prompt = None;
+        self.find_cache = None;
+        self.update_geometry();
+    }
+
+    /// All matches of the find text (cached until the text or the document changes).
+    fn find_matches(&mut self) -> Vec<(Pos, Pos)> {
+        let Some(p) = &self.prompt else {
+            return Vec::new();
+        };
+        if !matches!(p.kind, prompt::Kind::Find | prompt::Kind::Replace) {
+            return Vec::new();
+        }
+        let (needle, case) = (p.text(0).to_owned(), p.match_case);
+        if let Some((n, c, v, m)) = &self.find_cache
+            && *n == needle
+            && *c == case
+            && *v == self.doc_version
+        {
+            return m.clone();
+        }
+        let m = wp_edit::find_all(&self.file.doc, &needle, case);
+        self.find_cache = Some((needle, case, self.doc_version, m.clone()));
+        m
+    }
+
+    fn update_find_status(&mut self) {
+        let matches = self.find_matches();
+        let (a, b) = self.editor.sel.ordered();
+        let Some(p) = &mut self.prompt else { return };
+        if !matches!(p.kind, prompt::Kind::Find | prompt::Kind::Replace) || p.text(0).is_empty() {
+            p.status.clear();
+            return;
+        }
+        p.status = match matches.iter().position(|m| *m == (a, b)) {
+            Some(i) => format!("{} of {}", i + 1, matches.len()),
+            None if matches.is_empty() => "No results".to_owned(),
+            None => format!("{} results", matches.len()),
+        };
+    }
+
+    fn find_step(&mut self, backwards: bool) {
+        let Some(p) = &self.prompt else {
+            self.open_prompt(prompt::Kind::Find);
+            return;
+        };
+        let (needle, case) = (p.text(0).to_owned(), p.match_case);
+        if needle.is_empty() {
+            return;
+        }
+        self.editor.clear_pending();
+        self.editor
+            .find_next(&self.file.doc, &needle, case, backwards);
+        self.ensure_caret_visible();
+        self.update_find_status();
+    }
+
+    /// Live search while typing: select the first match at or after the selection start.
+    fn find_incremental(&mut self) {
+        let (a, _) = self.editor.sel.ordered();
+        self.editor.sel = Selection::caret(a);
+        let Some(p) = &self.prompt else { return };
+        let (needle, case) = (p.text(0).to_owned(), p.match_case);
+        if !needle.is_empty() && self.editor.find_next(&self.file.doc, &needle, case, false) {
+            self.ensure_caret_visible();
+        }
+        self.update_find_status();
+    }
+
+    fn prompt_submit(&mut self, shift: bool) {
+        let Some(p) = &self.prompt else { return };
+        let (kind, a, b, case) = (
+            p.kind,
+            p.text(0).to_owned(),
+            p.text(1).to_owned(),
+            p.match_case,
+        );
+        match kind {
+            prompt::Kind::Find => self.find_step(shift),
+            prompt::Kind::Replace => {
+                let c = self.editor.replace_next(&mut self.file.doc, &a, &b, case);
+                self.apply(c);
+                self.ensure_caret_visible();
+                self.update_find_status();
+            }
+            prompt::Kind::Hyperlink => {
+                self.close_prompt();
+                self.set_hyperlink(a.trim());
+            }
+            prompt::Kind::Comment => {
+                self.close_prompt();
+                self.add_comment(&a);
+            }
+        }
+    }
+
+    fn replace_all(&mut self) {
+        let Some(p) = &self.prompt else { return };
+        let (a, b, case) = (p.text(0).to_owned(), p.text(1).to_owned(), p.match_case);
+        let n = match self.editor.replace_all(&mut self.file.doc, &a, &b, case) {
+            Some((c, n)) => {
+                self.apply(Some(c));
+                n
+            }
+            None => 0,
+        };
+        if let Some(p) = &mut self.prompt {
+            p.status = format!("Replaced {n}");
+        }
+        self.find_cache = None;
+    }
+
+    fn prompt_key(&mut self, input: &KeyInput, event_loop: &ActiveEventLoop) {
+        let m = self.modifiers;
+        let (ctrl, shift, alt) = (m.control_key(), m.shift_key(), m.alt_key());
+        let Some(p) = &mut self.prompt else { return };
+        let mut text_changed = false;
+        match &input.key {
+            Key::Named(NamedKey::Escape) => self.close_prompt(),
+            Key::Named(NamedKey::Enter) => self.prompt_submit(shift),
+            Key::Named(NamedKey::Tab) => p.next_field(),
+            Key::Named(NamedKey::Backspace) => {
+                p.backspace();
+                text_changed = true;
+            }
+            Key::Named(NamedKey::Delete) => {
+                p.delete();
+                text_changed = true;
+            }
+            Key::Named(NamedKey::ArrowLeft) => p.left(),
+            Key::Named(NamedKey::ArrowRight) => p.right(),
+            Key::Named(NamedKey::Home) => p.home(),
+            Key::Named(NamedKey::End) => p.end(),
+            Key::Named(NamedKey::F3) => self.find_step(shift),
+            Key::Named(NamedKey::Space) => {
+                p.insert(" ");
+                text_changed = true;
+            }
+            Key::Character(ch) if alt && ch.eq_ignore_ascii_case("c") => {
+                p.match_case = !p.match_case;
+                self.find_cache = None;
+                text_changed = true;
+            }
+            Key::Character(ch)
+                if alt && ch.eq_ignore_ascii_case("a") && p.kind == prompt::Kind::Replace =>
+            {
+                self.replace_all()
+            }
+            Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("v") => {
+                if let Some(t) = self.clipboard.as_mut().and_then(|c| c.get_text().ok()) {
+                    if let Some(p) = &mut self.prompt {
+                        p.insert(&t.replace(['\r', '\n'], " "));
+                    }
+                    text_changed = true;
+                }
+            }
+            Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("f") => {
+                self.close_prompt();
+                self.open_prompt(prompt::Kind::Find);
+            }
+            Key::Character(ch) if ctrl && ch.eq_ignore_ascii_case("h") => {
+                self.close_prompt();
+                self.open_prompt(prompt::Kind::Replace);
+            }
+            Key::Character(_) if ctrl && !alt => {
+                // Other shortcuts (save, undo, …) still work while the bar is open.
+                let saved = self.prompt.take();
+                self.key(input.clone(), event_loop);
+                if self.prompt.is_none() {
+                    self.prompt = saved;
+                }
+            }
+            _ => {
+                if let Some(t) = &input.text
+                    && !t.chars().any(char::is_control)
+                {
+                    p.insert(t);
+                    text_changed = true;
+                }
+            }
+        }
+        if text_changed
+            && self
+                .prompt
+                .as_ref()
+                .is_some_and(|p| p.kind == prompt::Kind::Find || p.kind == prompt::Kind::Replace)
+        {
+            self.find_incremental();
+        }
+        self.show_caret();
+        self.redraw();
+    }
+
+    // ------------------------------------------------------------ hyperlinks & comments
+
+    fn link_at_caret(&self) -> Option<String> {
+        None
+    }
+
+    fn set_hyperlink(&mut self, _url: &str) {
+        self.flash("Hyperlinks are not supported yet");
+    }
+
+    fn add_comment(&mut self, _text: &str) {
+        self.flash("Comments are not supported yet");
     }
 
     fn copy(&mut self) {
@@ -1028,15 +1301,22 @@ impl App {
         self.ensure_caret_visible();
     }
 
-    fn key(&mut self, event: &KeyEvent, event_loop: &ActiveEventLoop) {
+    fn key(&mut self, input: KeyInput, event_loop: &ActiveEventLoop) {
         let m = self.modifiers;
         let (ctrl, shift, alt) = (m.control_key(), m.shift_key(), m.alt_key());
+        if self.prompt.is_some() {
+            self.prompt_key(&input, event_loop);
+            return;
+        }
         let focus = self.editor.sel.focus;
         let collapsed = self.editor.sel.is_empty();
         let mut vertical = false;
 
-        match event.key_without_modifiers() {
+        match input.key.clone() {
             Key::Named(named) => match named {
+                NamedKey::F3 => {
+                    self.command(if shift { "find_prev" } else { "find_next" }, event_loop)
+                }
                 NamedKey::ArrowLeft | NamedKey::ArrowRight => {
                     let doc = &self.file.doc;
                     let fwd = named == NamedKey::ArrowRight;
@@ -1159,7 +1439,7 @@ impl App {
                 };
                 if cmd.is_empty() {
                     // AltGr (Ctrl+Alt) produces characters on many keyboard layouts.
-                    if let Some(text) = &event.text
+                    if let Some(text) = &input.text
                         && !text.chars().any(char::is_control)
                     {
                         let c = self.editor.insert(&mut self.file.doc, text);
@@ -1191,6 +1471,9 @@ impl App {
                     "l" => "align_left",
                     "r" => "align_right",
                     "j" => "justify",
+                    "f" => "find",
+                    "h" => "replace",
+                    "k" => "hyperlink",
                     "]" => "grow",
                     "[" => "shrink",
                     "=" | "+" => "zoom_in",
@@ -1201,7 +1484,7 @@ impl App {
                 self.command(cmd, event_loop);
             }
             _ => {
-                if let Some(text) = &event.text
+                if let Some(text) = &input.text
                     && !ctrl
                     && !text.chars().any(char::is_control)
                 {
@@ -1221,8 +1504,14 @@ impl App {
     fn click(&mut self, event_loop: &ActiveEventLoop) {
         let (x, y) = (self.cursor.x as f32, self.cursor.y as f32);
         if y < self.top() {
-            if let Some(tool) = toolbar::hit(&self.buttons, x, y, self.scale()) {
-                self.tool_clicked(tool, event_loop);
+            if y < toolbar::HEIGHT_DIP * self.scale() {
+                if let Some(tool) = toolbar::hit(&self.buttons, x, y, self.scale()) {
+                    self.tool_clicked(tool, event_loop);
+                }
+            } else if let Some(p) = &mut self.prompt {
+                p.click(x);
+                self.show_caret();
+                self.redraw();
             }
             return;
         }
@@ -1342,6 +1631,28 @@ impl App {
                 })
                 .collect()
         };
+        // Find matches on the visible pages.
+        let mut match_rects = Vec::new();
+        if self.prompt.is_some() {
+            let shown: Vec<usize> = visible.iter().map(|v| v.0).collect();
+            for (s, e) in self.find_matches() {
+                if !self
+                    .engine
+                    .caret(&self.file.doc, to_doc(s))
+                    .is_some_and(|c| shown.contains(&c.page))
+                {
+                    continue;
+                }
+                for (p, x, y, w, h) in
+                    self.engine
+                        .selection_rects(&self.file.doc, to_doc(s), to_doc(e))
+                {
+                    if let Some((l, t)) = geo(p) {
+                        match_rects.push((l + x * ppt, t + y * ppt, w * ppt, h * ppt));
+                    }
+                }
+            }
+        }
         let caret = self
             .engine
             .caret(&self.file.doc, to_doc(self.editor.sel.focus));
@@ -1379,6 +1690,8 @@ impl App {
             ui,
             buttons,
             hover_tool,
+            prompt,
+            caret_on,
             ..
         } = self;
         let surface = surface.as_mut().unwrap();
@@ -1392,6 +1705,9 @@ impl App {
                 canvas.fill_rect(left + scale, top + 2.0 * scale, *pw, *ph, 0xc4c4c4);
                 canvas.fill_rect(*left, *top, *pw, *ph, 0xffffff);
                 canvas.draw_page(dp, *left, *top, ppt, &engine.fonts, glyphs, &mut provider);
+            }
+            for (x, y, w, h) in &match_rects {
+                canvas.blend_rect(*x, *y, *w, *h, 0xffd400, 110);
             }
             for (x, y, w, h) in &sel_rects {
                 canvas.blend_rect(*x, *y, *w, *h, SELECTION, 80);
@@ -1411,6 +1727,18 @@ impl App {
                 view_w,
                 scale,
             );
+            if let Some(p) = prompt {
+                p.draw(
+                    canvas,
+                    &engine.fonts,
+                    glyphs,
+                    &ui.regular,
+                    toolbar::HEIGHT_DIP * scale,
+                    view_w,
+                    scale,
+                    *caret_on,
+                );
+            }
             let status_h = STATUS_DIP * scale;
             let sy = canvas.height as f32 - status_h;
             canvas.fill_rect(0.0, sy, view_w, status_h, 0xf3f3f3);
@@ -1657,11 +1985,22 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                self.key(&event, event_loop);
+                let input = KeyInput {
+                    key: event.key_without_modifiers(),
+                    text: event.text.as_ref().map(|t| t.to_string()),
+                };
+                self.key(input, event_loop);
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
-                let c = self.editor.insert(&mut self.file.doc, &text);
-                self.apply(c);
+                if let Some(p) = &mut self.prompt {
+                    p.insert(&text);
+                    if matches!(p.kind, prompt::Kind::Find | prompt::Kind::Replace) {
+                        self.find_incremental();
+                    }
+                } else {
+                    let c = self.editor.insert(&mut self.file.doc, &text);
+                    self.apply(c);
+                }
                 self.show_caret();
                 self.redraw();
             }
