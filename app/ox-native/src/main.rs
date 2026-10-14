@@ -8,6 +8,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bench;
+mod comments_ui;
 mod cpu;
 mod images;
 mod prompt;
@@ -31,7 +32,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{CursorIcon, Window, WindowId};
 use wp_docx::{BUILTIN_STYLES, DocxFile};
-use wp_edit::{CellRef, Change, Editor, Pos, Selection, TableOp};
+use wp_edit::{CellRef, Change, CommentAnchor, Editor, Pos, Selection, TableOp};
 use wp_layout::{DocPos, Engine, style};
 use wp_model::{
     Align, Block, FontName, HIGHLIGHTS, NumFormat, NumRef, ParaEdit, RunEdit, StyleKind, VertAlign,
@@ -167,6 +168,13 @@ struct App {
     /// Bumped on every document change; keys the find-match cache.
     doc_version: u64,
     find_cache: Option<FindCache>,
+    /// Comment anchors, cached per document version.
+    anchors_cache: Option<(u64, Vec<CommentAnchor>)>,
+    show_comments: bool,
+    /// Width of the comments pane (0 when hidden or there are no comments).
+    pane_w: f32,
+    /// Balloons drawn last frame: (x, y, w, h, comment id), for clicks.
+    balloon_hits: Vec<(f32, f32, f32, f32, i64)>,
     clipboard: Option<arboard::Clipboard>,
     first_frame_done: bool,
 }
@@ -208,6 +216,10 @@ impl App {
             prompt: None,
             doc_version: 0,
             find_cache: None,
+            anchors_cache: None,
+            show_comments: true,
+            pane_w: 0.0,
+            balloon_hits: Vec::new(),
             clipboard: arboard::Clipboard::new().ok(),
             first_frame_done: false,
         };
@@ -248,6 +260,12 @@ impl App {
     }
 
     fn update_geometry(&mut self) {
+        let has_comments = self.show_comments && !self.comment_anchors().is_empty();
+        self.pane_w = if has_comments {
+            comments_ui::PANE_DIP * self.scale()
+        } else {
+            0.0
+        };
         let ppt = self.ppt();
         let gap = PAGE_GAP_DIP * self.scale();
         let mut y = gap;
@@ -263,7 +281,7 @@ impl App {
 
     fn page_left(&self, page: usize) -> f32 {
         let pw = self.engine.page_size(page).0 * self.ppt();
-        ((self.view_size().0 - pw) / 2.0).max(PAGE_GAP_DIP * self.scale())
+        ((self.view_size().0 - self.pane_w - pw) / 2.0).max(PAGE_GAP_DIP * self.scale())
     }
 
     /// Screen y of a page's top edge.
@@ -297,6 +315,7 @@ impl App {
     // ------------------------------------------------------------ document state
 
     fn after_load(&mut self) {
+        self.doc_version += 1;
         self.editor = Editor::new();
         self.editor.sel = Selection::caret(Editor::first_pos(&self.file.doc));
         self.engine.layout(&self.file.doc);
@@ -1009,6 +1028,11 @@ impl App {
                 "find_prev" => self.find_step(true),
                 "hyperlink" => self.open_prompt(prompt::Kind::Hyperlink),
                 "remove_link" => self.set_hyperlink(""),
+                "delete_comment" => self.delete_comment(),
+                "toggle_comments" => {
+                    self.show_comments = !self.show_comments;
+                    self.update_geometry();
+                }
                 "comment" => {
                     if self.editor.sel.is_empty() {
                         let w = Editor::word_at(&self.file.doc, self.editor.sel.focus);
@@ -1328,8 +1352,101 @@ impl App {
         }
     }
 
-    fn add_comment(&mut self, _text: &str) {
-        self.flash("Comments are not supported yet");
+    /// Comment anchors in the document (cached until it changes).
+    fn comment_anchors(&mut self) -> Vec<CommentAnchor> {
+        if let Some((v, a)) = &self.anchors_cache
+            && *v == self.doc_version
+        {
+            return a.clone();
+        }
+        let a = wp_edit::comment_anchors(&self.file.doc);
+        self.anchors_cache = Some((self.doc_version, a.clone()));
+        a
+    }
+
+    /// The comment whose range contains the caret.
+    fn comment_at_caret(&mut self) -> Option<i64> {
+        let f = self.editor.sel.focus;
+        self.comment_anchors()
+            .into_iter()
+            .rev()
+            .find(|a| a.start <= f && f <= a.end)
+            .map(|a| a.id)
+    }
+
+    fn add_comment(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let (name, initials) = comments_ui::author();
+        let id = self
+            .file
+            .add_comment(name, initials, &comments_ui::now_iso(), text);
+        let c = self.editor.anchor_comment(&mut self.file.doc, id);
+        self.show_comments = true;
+        self.apply(c);
+    }
+
+    fn delete_comment(&mut self) {
+        let Some(id) = self.comment_at_caret() else {
+            self.flash("Put the cursor in a commented range to delete its comment");
+            return;
+        };
+        let c = self.editor.remove_comment(&mut self.file.doc, id);
+        self.file.delete_comment(id);
+        self.apply(c);
+    }
+
+    /// Lays out the comment balloons for the current view (device pixels).
+    fn layout_balloons(&mut self, view_w: f32, top: f32, view_h: f32) -> Vec<comments_ui::Balloon> {
+        let mut out = Vec::new();
+        if self.pane_w <= 0.0 {
+            return out;
+        }
+        let s = self.scale();
+        let ppt = self.ppt();
+        let (x, w) = (view_w - self.pane_w + 12.0 * s, self.pane_w - 24.0 * s);
+        let size = comments_ui::text_size(s);
+        let active = self.comment_at_caret();
+        let mut next_y = top + 8.0 * s;
+        for a in self.comment_anchors() {
+            let Some(c) = self.engine.caret(&self.file.doc, to_doc(a.start)) else {
+                continue;
+            };
+            let anchor_y = self.page_screen_top(c.page) + (c.y + c.h * 0.5) * ppt;
+            if anchor_y > top + view_h + 200.0 * s {
+                break;
+            }
+            let Some(cm) = self.file.doc.comments.iter().find(|cm| cm.id == a.id) else {
+                continue;
+            };
+            let ui = &self.ui.regular;
+            let lines = comments_ui::wrap(|t| ui.measure(t, size), &cm.text, w - 20.0 * s);
+            let h = comments_ui::balloon_height(lines.len(), s);
+            let y = (anchor_y - 10.0 * s).max(next_y);
+            next_y = y + h + 8.0 * s;
+            if y + h < top {
+                continue;
+            }
+            out.push(comments_ui::Balloon {
+                id: a.id,
+                x,
+                y,
+                w,
+                h,
+                anchor_y,
+                author: if cm.author.is_empty() {
+                    "Author".to_owned()
+                } else {
+                    cm.author.clone()
+                },
+                when: comments_ui::short_date(&cm.date),
+                lines,
+                active: active == Some(a.id),
+            });
+        }
+        out
     }
 
     fn copy(&mut self) {
@@ -1501,6 +1618,7 @@ impl App {
                     "1" => "style:Heading1",
                     "2" => "style:Heading2",
                     "3" => "style:Heading3",
+                    "m" | "M" => "comment",
                     _ => "",
                 };
                 if cmd.is_empty() {
@@ -1582,6 +1700,25 @@ impl App {
             return;
         }
         if y > self.top() + self.view_size().1 {
+            return;
+        }
+        if self.pane_w > 0.0 && x >= self.view_size().0 - self.pane_w {
+            let hit = self
+                .balloon_hits
+                .iter()
+                .find(|(bx, by, bw, bh, _)| x >= *bx && x <= bx + bw && y >= *by && y <= by + bh)
+                .map(|b| b.4);
+            if let Some(a) =
+                hit.and_then(|id| self.comment_anchors().into_iter().find(|a| a.id == id))
+            {
+                self.editor.clear_pending();
+                self.editor.sel = Selection {
+                    anchor: a.start,
+                    focus: a.end,
+                };
+                self.ensure_caret_visible();
+                self.redraw();
+            }
             return;
         }
         let Some((page, px, py)) = self.screen_to_page(x, y) else {
@@ -1735,6 +1872,36 @@ impl App {
         let caret_rect = caret
             .filter(|_| self.editor.sel.is_empty() && self.caret_on)
             .and_then(|c| geo(c.page).map(|(l, t)| (l + c.x * ppt, t + c.y * ppt, c.h * ppt)));
+        // Commented ranges on the visible pages, and the balloons.
+        let mut comment_rects = Vec::new();
+        if self.pane_w > 0.0 {
+            let shown: Vec<usize> = visible.iter().map(|v| v.0).collect();
+            let active = self.comment_at_caret();
+            for an in self.comment_anchors() {
+                if !self
+                    .engine
+                    .caret(&self.file.doc, to_doc(an.start))
+                    .is_some_and(|c| shown.contains(&c.page))
+                {
+                    continue;
+                }
+                let alpha = if active == Some(an.id) { 140 } else { 70 };
+                for (p, x, y, w, h) in
+                    self.engine
+                        .selection_rects(&self.file.doc, to_doc(an.start), to_doc(an.end))
+                {
+                    if let Some((l, t)) = geo(p) {
+                        comment_rects.push((l + x * ppt, t + y * ppt, w * ppt, h * ppt, alpha));
+                    }
+                }
+            }
+        }
+        let balloons = self.layout_balloons(view_w, top_px, view_h);
+        self.balloon_hits = balloons
+            .iter()
+            .map(|b| (b.x, b.y, b.w, b.h, b.id))
+            .collect();
+        let pane_w = self.pane_w;
         let tb_state = self.toolbar_state();
 
         // Status bar text.
@@ -1785,6 +1952,23 @@ impl App {
                 canvas.fill_rect(left + scale, top + 2.0 * scale, *pw, *ph, 0xc4c4c4);
                 canvas.fill_rect(*left, *top, *pw, *ph, 0xffffff);
                 canvas.draw_page(dp, *left, *top, ppt, &engine.fonts, glyphs, &mut provider);
+            }
+            for (x, y, w, h, alpha) in &comment_rects {
+                canvas.blend_rect(*x, *y, *w, *h, comments_ui::RANGE_COLOR, *alpha);
+            }
+            if pane_w > 0.0 {
+                comments_ui::draw(
+                    canvas,
+                    &engine.fonts,
+                    glyphs,
+                    ui,
+                    view_w - pane_w,
+                    top_px,
+                    pane_w,
+                    view_h,
+                    &balloons,
+                    scale,
+                );
             }
             for (x, y, w, h) in &match_rects {
                 canvas.blend_rect(*x, *y, *w, *h, 0xffd400, 110);
@@ -1972,10 +2156,18 @@ fn build_menu() -> Menu {
         &item("delete_col", "Delete Colu&mn", None),
         &item("delete_table", "&Delete Table", None),
     ]);
+    let review = Submenu::new("&Review", true);
+    let _ = review.append_items(&[
+        &item("comment", "New &Comment\u{2026}", Some("CmdOrCtrl+Alt+M")),
+        &item("delete_comment", "&Delete Comment", None),
+        &item("toggle_comments", "&Show Comments", None),
+    ]);
     let help = Submenu::new("&Help", true);
     let _ = help.append_items(&[&item("about", "&About ox-office", None)]);
     let menu = Menu::new();
-    let _ = menu.append_items(&[&file, &edit, &view, &insert, &format, &table, &help]);
+    let _ = menu.append_items(&[
+        &file, &edit, &view, &insert, &format, &table, &review, &help,
+    ]);
     menu
 }
 

@@ -10,10 +10,13 @@ use wp_model::{NumRef, ObjectKind, escape_attr};
 use crate::{DocxFile, parts};
 
 const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
-const REL_BASE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+pub(crate) const REL_BASE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const CT_NUMBERING: &str =
     "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml";
 const CT_STYLES: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml";
+pub(crate) const CT_COMMENTS: &str =
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml";
 
 #[derive(Debug, Default, Clone)]
 pub struct PackageEdits {
@@ -28,6 +31,11 @@ pub struct PackageEdits {
     /// Existing styles/numbering parts (from the main part's relationships).
     pub(crate) styles_part: Option<String>,
     pub(crate) numbering_part: Option<String>,
+    /// Existing comments part, and Word's companion parts (commentsExtended, …).
+    pub(crate) comments_part: Option<String>,
+    pub(crate) comment_side_parts: Vec<String>,
+    pub(crate) added_comments: Vec<i64>,
+    pub(crate) removed_comments: Vec<i64>,
     bullet_list: Option<u32>,
     number_list: Option<u32>,
     counter: u32,
@@ -88,7 +96,7 @@ fn list_xml(abstract_id: u32, bullet: bool) -> String {
     s
 }
 
-fn wrap(root: &str, inner: &str) -> String {
+pub(crate) fn wrap(root: &str, inner: &str) -> String {
     format!("<w:{root} xmlns:w=\"{W_NS}\">{inner}</w:{root}>")
 }
 
@@ -103,7 +111,7 @@ fn mime_for(ext: &str) -> Option<&'static str> {
 }
 
 /// Directory of a part name, for relative relationship targets: `/word/document.xml` -> `/word/`.
-fn dir_of(part: &str) -> &str {
+pub(crate) fn dir_of(part: &str) -> &str {
     part.rfind('/').map_or("/", |i| &part[..=i])
 }
 
@@ -270,7 +278,8 @@ impl DocxFile {
     /// All part replacements for saving: the main document plus every package addition.
     pub(crate) fn save_parts(&mut self) -> crate::Result<Vec<(String, Vec<u8>)>> {
         let mut out = vec![(self.main_part.clone(), self.doc.to_document_xml())];
-        let e = self.edits.clone();
+        let mut e = self.edits.clone();
+        self.comment_parts(&mut e, &mut out)?;
         for (p, b) in &e.new_parts {
             out.push((p.clone(), b.clone()));
         }
@@ -368,7 +377,7 @@ impl DocxFile {
 
 /// Inserts `text` before the closing tag that ends with `suffix` (e.g. `":styles>"` matches
 /// `</w:styles>`).
-fn insert_before_last(xml: &mut String, suffix: &str, text: &str) {
+pub(crate) fn insert_before_last(xml: &mut String, suffix: &str, text: &str) {
     let Some(end) = xml.rfind(suffix) else { return };
     let start = if suffix.starts_with("</") {
         Some(end)

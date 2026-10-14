@@ -14,12 +14,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+mod comment;
 mod edit;
 mod format;
 mod link;
 mod table;
 mod xml;
 
+pub use comment::{CommentMark, comment_mark};
 pub use edit::balance_markers;
 pub use format::{HIGHLIGHTS, ParaEdit, RunEdit, edit_run_props};
 pub use link::{Link, escape_attr, link_tag, tag_attrs};
@@ -683,6 +685,21 @@ pub struct Document {
     /// Footnote and endnote content by note id.
     pub footnotes: HashMap<i64, Vec<Block>>,
     pub endnotes: HashMap<i64, Vec<Block>>,
+    /// Comments (from `comments.xml` plus any added while editing).
+    pub comments: Vec<Comment>,
+}
+
+/// A review comment. Its place in the text is marked in the body by `w:commentRangeStart`,
+/// `w:commentRangeEnd` and a `w:commentReference` run with the same id.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Comment {
+    pub id: i64,
+    pub author: String,
+    pub initials: String,
+    /// ISO 8601, as stored (`2026-10-13T23:24:00Z`).
+    pub date: String,
+    /// Plain text, paragraphs separated by `\n`.
+    pub text: String,
 }
 
 impl Document {

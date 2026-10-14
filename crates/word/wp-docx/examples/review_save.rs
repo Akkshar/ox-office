@@ -54,6 +54,50 @@ fn main() {
     ed.set_link(&mut f.doc, None, "").unwrap();
     f.save_as(out.join("links-existing.docx")).unwrap();
 
+    // Comments: a new comments part in a blank document (one comment across two paragraphs).
+    let mut f = wp_docx::blank().unwrap();
+    let mut ed = Editor::new();
+    ed.sel = Selection::caret(Editor::first_pos(&f.doc));
+    ed.insert(&mut f.doc, "First paragraph & more.").unwrap();
+    ed.split(&mut f.doc).unwrap();
+    ed.insert(&mut f.doc, "Second paragraph.").unwrap();
+    ed.sel = Selection {
+        anchor: Pos::body(0, 6),
+        focus: Pos::body(1, 6),
+    };
+    let id = f.add_comment(
+        "ox tester",
+        "OT",
+        "2026-10-14T12:00:00Z",
+        "Spans <two> paragraphs\nand has two lines",
+    );
+    ed.anchor_comment(&mut f.doc, id).unwrap();
+    f.save_as(out.join("comments-new.docx")).unwrap();
+
+    // Comments in a document that has them (torture.docx): add one, delete Word's own.
+    if let Ok(mut f) = wp_docx::open(existing.with_file_name("torture.docx")) {
+        let mut ed = Editor::new();
+        let start = Editor::first_pos(&f.doc);
+        ed.sel = Editor::word_at(&f.doc, start);
+        let id = f.add_comment(
+            "ox tester",
+            "OT",
+            "2026-10-14T12:00:00Z",
+            "Added by ox-office",
+        );
+        ed.anchor_comment(&mut f.doc, id).unwrap();
+        let old: Vec<i64> = wp_edit::comment_anchors(&f.doc)
+            .iter()
+            .map(|a| a.id)
+            .filter(|i| *i != id)
+            .collect();
+        for i in old {
+            ed.remove_comment(&mut f.doc, i).unwrap();
+            f.delete_comment(i);
+        }
+        f.save_as(out.join("comments-existing.docx")).unwrap();
+    }
+
     for name in ["links-new.docx", "links-existing.docx"] {
         let again = wp_docx::open(out.join(name)).unwrap();
         let n: usize = again

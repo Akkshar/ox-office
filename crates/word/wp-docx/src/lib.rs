@@ -11,6 +11,7 @@ use wp_model::Document;
 pub use edits::{BUILTIN_STYLES, PackageEdits};
 
 mod body;
+mod comments;
 mod edits;
 mod parts;
 mod props;
@@ -39,6 +40,7 @@ const REL_HEADER: &str = "/header";
 const REL_FOOTER: &str = "/footer";
 const REL_FOOTNOTES: &str = "/footnotes";
 const REL_ENDNOTES: &str = "/endnotes";
+const REL_COMMENTS: &str = "/comments";
 
 /// An open .docx: the package (for saving and images) plus the parsed document.
 pub struct DocxFile {
@@ -118,6 +120,16 @@ pub fn from_package(mut package: Package) -> Result<DocxFile> {
         } else if ty.ends_with(REL_HEADER) || ty.ends_with(REL_FOOTER) {
             if let Ok(blocks) = parts::parse_story(&bytes) {
                 doc.headers_footers.insert(rel.id.clone(), blocks);
+            }
+        } else if ty.ends_with("/commentsExtended")
+            || ty.ends_with("/commentsIds")
+            || ty.ends_with("/commentsExtensible")
+        {
+            edits.comment_side_parts.push(rel.target.clone());
+        } else if ty.ends_with(REL_COMMENTS) {
+            edits.comments_part = Some(rel.target.clone());
+            if let Ok(c) = parts::parse_comments(&bytes) {
+                doc.comments = c;
             }
         } else if ty.ends_with(REL_FOOTNOTES) {
             if let Ok(n) = parts::parse_notes(&bytes) {

@@ -12,6 +12,40 @@ use crate::body::visible_borders;
 use crate::props::{parse_ppr, parse_rpr, twips};
 use crate::tree::{self, Node, Ns, NsMap};
 
+/// Comments of a comments part, in file order.
+pub fn parse_comments(xml: &[u8]) -> Result<Vec<wp_model::Comment>> {
+    let r = root(xml)?;
+    fn text(n: &Node, out: &mut String) {
+        if n.is(Ns::W, "t") {
+            out.push_str(&n.text);
+        } else if n.is(Ns::W, "tab") {
+            out.push('\t');
+        }
+        for c in &n.children {
+            text(c, out);
+        }
+    }
+    Ok(r.ws("comment")
+        .filter_map(|c| {
+            let paras: Vec<String> = c
+                .ws("p")
+                .map(|p| {
+                    let mut s = String::new();
+                    text(p, &mut s);
+                    s
+                })
+                .collect();
+            Some(wp_model::Comment {
+                id: c.attr("id")?.parse().ok()?,
+                author: c.attr("author").unwrap_or_default().to_owned(),
+                initials: c.attr("initials").unwrap_or_default().to_owned(),
+                date: c.attr("date").unwrap_or_default().to_owned(),
+                text: paras.join("\n"),
+            })
+        })
+        .collect())
+}
+
 /// Blocks of a header or footer part.
 pub fn parse_story(xml: &[u8]) -> Result<Vec<wp_model::Block>> {
     let x = &xml[root_start(xml)..];
