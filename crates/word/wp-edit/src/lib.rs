@@ -11,11 +11,13 @@ use std::time::{Duration, Instant};
 
 use wp_model::{Document, RunEdit};
 
+mod link;
 mod nav;
 mod ops;
 mod search;
 mod table;
 
+pub use link::link_at;
 pub use nav::{para, paras_between};
 pub use search::find_all;
 pub use table::TableOp;

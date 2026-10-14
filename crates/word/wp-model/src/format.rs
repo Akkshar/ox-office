@@ -30,6 +30,8 @@ pub enum RunEdit {
     /// A highlight name (`"yellow"`, `"green"`, …) or `None` to remove.
     Highlight(Option<String>),
     VertAlign(VertAlign),
+    /// Sets (or removes) the character style.
+    CharStyle(Option<String>),
     /// Removes direct formatting, keeping the character style.
     Clear,
 }
@@ -439,6 +441,15 @@ pub fn edit_run_props(
                 Some(empty_el(w, "vertAlign", &[("val", val.into())])),
             );
         }
+        RunEdit::CharStyle(s) => {
+            p.style = s.clone();
+            el.set(
+                RPR_ORDER,
+                "rStyle",
+                s.as_ref()
+                    .map(|v| empty_el(w, "rStyle", &[("val", v.clone())])),
+            );
+        }
         RunEdit::Clear => {
             p = RunProps {
                 style: props.style.clone(),
@@ -530,7 +541,7 @@ fn edit_para_props(props: &mut ParaProps, raw: Option<&[u8]>, w: &str, edit: &Pa
 impl Paragraph {
     /// Splits the run straddling `offset` and returns the child index where `offset` begins
     /// (after zero-width children that sit exactly at `offset`).
-    fn boundary(&mut self, offset: usize) -> usize {
+    pub(crate) fn boundary(&mut self, offset: usize) -> usize {
         let mut at = 0usize;
         let mut i = 0;
         while i < self.children.len() {
@@ -564,7 +575,7 @@ impl Paragraph {
     }
 
     /// Merges adjacent runs with identical formatting.
-    fn merge_runs(&mut self) {
+    pub(crate) fn merge_runs(&mut self) {
         let mut out: Vec<Child> = Vec::with_capacity(self.children.len());
         for c in std::mem::take(&mut self.children) {
             if let (

@@ -16,11 +16,13 @@ use std::sync::Arc;
 
 mod edit;
 mod format;
+mod link;
 mod table;
 mod xml;
 
 pub use edit::balance_markers;
 pub use format::{HIGHLIGHTS, ParaEdit, RunEdit, edit_run_props};
+pub use link::{Link, escape_attr, link_tag, tag_attrs};
 pub use xml::escape_text;
 
 /// A verbatim XML fragment from the source document.
@@ -642,6 +644,8 @@ pub struct Document {
     pub w_prefix: String,
     /// Image relationship id -> part name, from `document.xml.rels`.
     pub image_parts: HashMap<String, String>,
+    /// External hyperlink relationship id -> target URL.
+    pub hyperlinks: HashMap<String, String>,
 }
 
 impl Document {

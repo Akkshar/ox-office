@@ -1,10 +1,11 @@
-//! Package-level additions made while editing: built-in styles, list definitions and pictures.
+//! Package-level additions made while editing: built-in styles, list definitions, pictures and
+//! hyperlink targets.
 //!
 //! Additions are kept separately and applied on top of the original parts at save time (new
 //! parts, relationship and content-type entries, style and numbering fragments), so saving twice
 //! gives the same result and nothing else in the package changes.
 
-use wp_model::{NumRef, ObjectKind};
+use wp_model::{NumRef, ObjectKind, escape_attr};
 
 use crate::{DocxFile, parts};
 
@@ -243,6 +244,20 @@ impl DocxFile {
         ))
     }
 
+    /// Adds an external hyperlink relationship and returns its id (reusing one with the same
+    /// target).
+    pub fn add_hyperlink(&mut self, url: &str) -> String {
+        if let Some((id, _)) = self.doc.hyperlinks.iter().find(|(_, t)| *t == url) {
+            return id.clone();
+        }
+        let id = self.next_id("rIdOxLink");
+        self.edits
+            .new_rels
+            .push((id.clone(), format!("{REL_BASE}/hyperlink"), url.to_owned()));
+        self.doc.hyperlinks.insert(id.clone(), url.to_owned());
+        id
+    }
+
     /// Bytes of a part added while editing (e.g. a newly inserted picture).
     pub(crate) fn added_part(&self, part: &str) -> Option<&[u8]> {
         self.edits
@@ -273,7 +288,15 @@ impl DocxFile {
                 .new_rels
                 .iter()
                 .map(|(id, ty, t)| {
-                    format!("<Relationship Id=\"{id}\" Type=\"{ty}\" Target=\"{t}\"/>")
+                    let mode = if ty.ends_with("/hyperlink") {
+                        " TargetMode=\"External\""
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "<Relationship Id=\"{id}\" Type=\"{ty}\" Target=\"{}\"{mode}/>",
+                        escape_attr(t)
+                    )
                 })
                 .collect();
             insert_before_last(&mut xml, "</Relationships>", &entries);

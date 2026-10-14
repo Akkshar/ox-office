@@ -34,6 +34,7 @@ const REL_NUMBERING: &str = "/numbering";
 const REL_THEME: &str = "/theme";
 const REL_SETTINGS: &str = "/settings";
 const REL_IMAGE: &str = "/image";
+const REL_HYPERLINK: &str = "/hyperlink";
 
 /// An open .docx: the package (for saving and images) plus the parsed document.
 pub struct DocxFile {
@@ -76,6 +77,9 @@ pub fn from_package(mut package: Package) -> Result<DocxFile> {
     let mut edits = PackageEdits::default();
     for rel in package.relationships(&main_part)? {
         if rel.external {
+            if rel.rel_type.ends_with(REL_HYPERLINK) {
+                doc.hyperlinks.insert(rel.id.clone(), rel.target.clone());
+            }
             continue;
         }
         let ty = rel.rel_type.clone();

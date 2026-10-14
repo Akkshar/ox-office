@@ -1008,6 +1008,7 @@ impl App {
                 "find_next" => self.find_step(false),
                 "find_prev" => self.find_step(true),
                 "hyperlink" => self.open_prompt(prompt::Kind::Hyperlink),
+                "remove_link" => self.set_hyperlink(""),
                 "comment" => {
                     if self.editor.sel.is_empty() {
                         let w = Editor::word_at(&self.file.doc, self.editor.sel.focus);
@@ -1254,12 +1255,77 @@ impl App {
 
     // ------------------------------------------------------------ hyperlinks & comments
 
-    fn link_at_caret(&self) -> Option<String> {
-        None
+    /// Target of a link: its URL, or `#bookmark` for a place in the document.
+    fn link_target(&self, link: &wp_model::Link) -> Option<String> {
+        match (&link.rel_id, &link.anchor) {
+            (Some(id), _) => self.file.doc.hyperlinks.get(id).cloned(),
+            (None, Some(a)) => Some(format!("#{a}")),
+            _ => None,
+        }
     }
 
-    fn set_hyperlink(&mut self, _url: &str) {
-        self.flash("Hyperlinks are not supported yet");
+    fn link_at_caret(&self) -> Option<String> {
+        let l = wp_edit::link_at(&self.file.doc, self.editor.sel.focus)?;
+        self.link_target(&l)
+    }
+
+    /// Links the selection to `url`, or removes the link when `url` is empty.
+    fn set_hyperlink(&mut self, url: &str) {
+        let tag = if url.is_empty() {
+            None
+        } else {
+            // Bare addresses get a scheme, as in Word.
+            let url = if url.starts_with('#') || url.contains(':') {
+                url.to_owned()
+            } else if url.contains('@') && !url.contains('/') {
+                format!("mailto:{url}")
+            } else {
+                format!("http://{url}")
+            };
+            self.file.ensure_style("Hyperlink");
+            let w = self.file.doc.w_prefix.clone();
+            Some(match url.strip_prefix('#') {
+                Some(anchor) => wp_model::link_tag(&w, None, Some(anchor)),
+                None => {
+                    let id = self.file.add_hyperlink(&url);
+                    wp_model::link_tag(&w, Some(&id), None)
+                }
+            })
+        };
+        let display = url.trim_start_matches("mailto:").to_owned();
+        let c = self.editor.set_link(&mut self.file.doc, tag, &display);
+        if c.is_none() {
+            self.flash(if url.is_empty() {
+                "No link here"
+            } else {
+                "Select text within one paragraph to link it"
+            });
+        }
+        self.apply(c);
+    }
+
+    /// Opens a link target: web and mail addresses in the default program, bookmarks unsupported.
+    fn follow_link(&mut self, target: &str) {
+        let lower = target.to_ascii_lowercase();
+        if !(lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("mailto:"))
+        {
+            self.flash(format!("Can't open {target}"));
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let ok = std::process::Command::new("rundll32")
+                .args(["url.dll,FileProtocolHandler", target])
+                .spawn()
+                .is_ok();
+            self.flash(if ok {
+                format!("Opening {target}")
+            } else {
+                format!("Couldn't open {target}")
+            });
+        }
     }
 
     fn add_comment(&mut self, _text: &str) {
@@ -1536,6 +1602,16 @@ impl App {
             _ => 1,
         };
         self.last_click = Some((now, self.cursor, count));
+        if count == 1
+            && self.modifiers.control_key()
+            && let Some(l) = wp_edit::link_at(&self.file.doc, pos)
+            && l.range.contains(&pos.offset)
+            && let Some(t) = self.link_target(&l)
+        {
+            self.follow_link(&t);
+            self.redraw();
+            return;
+        }
         self.editor.clear_pending();
         match count {
             1 if self.modifiers.shift_key() => self.editor.sel.focus = pos,
@@ -1675,10 +1751,14 @@ impl App {
             self.words,
             if self.words == 1 { "" } else { "s" }
         );
-        let right_text = match (&self.status, self.hover_tool) {
-            (_, Some(t)) => format!("{}    {:.0}%", toolbar::tooltip(t), self.zoom * 100.0),
-            (Some((msg, _)), None) => format!("{msg}    {:.0}%", self.zoom * 100.0),
-            (None, None) => format!("{:.0}%", self.zoom * 100.0),
+        let link = self
+            .link_at_caret()
+            .map(|t| format!("{t} (Ctrl+Click to open)"));
+        let right_text = match (&self.status, self.hover_tool, link) {
+            (_, Some(t), _) => format!("{}    {:.0}%", toolbar::tooltip(t), self.zoom * 100.0),
+            (Some((msg, _)), None, _) => format!("{msg}    {:.0}%", self.zoom * 100.0),
+            (None, None, Some(l)) => format!("{l}    {:.0}%", self.zoom * 100.0),
+            (None, None, None) => format!("{:.0}%", self.zoom * 100.0),
         };
 
         let App {
@@ -1822,6 +1902,9 @@ fn build_menu() -> Menu {
     let _ = insert.append_items(&[
         &item("insert_picture", "&Picture\u{2026}", None),
         &item("page_break", "Page &Break", Some("CmdOrCtrl+Enter")),
+        &sep(),
+        &item("hyperlink", "&Link\u{2026}", Some("CmdOrCtrl+K")),
+        &item("remove_link", "&Remove Link", None),
     ]);
     let styles = Submenu::new("&Style", true);
     for (i, (id, name)) in BUILTIN_STYLES.iter().enumerate() {

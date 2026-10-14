@@ -29,6 +29,18 @@ def main() -> int:
                     first = paras(1).Range.Text.strip()[:50]
                     last = paras(paras.Count).Range.Text.strip()[:30]
                     print(f"OK    {f.name:<28} {doc.ComputeStatistics(WD_STATISTIC_PAGES):>4} pages | first: {first!r} | last: {last!r}")
+                    # Review content Word found, so saved links/comments/revisions can be checked.
+                    links = [
+                        (h.TextToDisplay, h.Address or f"#{h.SubAddress}") for h in doc.Hyperlinks
+                    ]
+                    comments = [(c.Scope.Text[:30], c.Range.Text[:40]) for c in doc.Comments]
+                    revs = [(r.Type, r.Range.Text[:30]) for r in doc.Revisions]
+                    notes = doc.Footnotes.Count, doc.Endnotes.Count
+                    for name, items in (("links", links), ("comments", comments), ("revisions", revs)):
+                        if items:
+                            print(f"      {name}: {items}")
+                    if any(notes):
+                        print(f"      footnotes/endnotes: {notes}")
                 finally:
                     doc.Close(WD_DO_NOT_SAVE)
             except Exception as e:  # Word refused or needed repair
