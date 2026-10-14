@@ -7,6 +7,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod auto_cmd;
+mod automation;
 mod bench;
 mod comments_ui;
 mod cpu;
@@ -99,6 +101,8 @@ const LINE_SPACINGS: &[f32] = &[1.0, 1.08, 1.15, 1.5, 2.0, 2.5, 3.0];
 
 enum UserEvent {
     Menu(String),
+    /// An automation request (JSON) and where to send the JSON reply.
+    Automation(String, std::sync::mpsc::Sender<String>),
 }
 
 /// Find text, match-case flag, document version and the matches found.
@@ -185,6 +189,11 @@ struct App {
     spell_suggestions: Vec<String>,
     clipboard: Option<arboard::Clipboard>,
     first_frame_done: bool,
+    /// Driven by tests (hidden window, no dialogs): the path the next file dialog returns,
+    /// and the last error instead of a message box.
+    automation: bool,
+    next_path: Option<PathBuf>,
+    last_error: Option<String>,
 }
 
 impl App {
@@ -235,6 +244,9 @@ impl App {
             spell_suggestions: Vec::new(),
             clipboard: arboard::Clipboard::new().ok(),
             first_frame_done: false,
+            automation: false,
+            next_path: None,
+            last_error: None,
         };
         app.after_load();
         app
@@ -486,7 +498,11 @@ impl App {
 
     // ------------------------------------------------------------ dialogs and files
 
-    fn error(&self, title: &str, msg: String) {
+    fn error(&mut self, title: &str, msg: String) {
+        if self.automation {
+            self.last_error = Some(format!("{title}: {msg}"));
+            return;
+        }
         let mut d = MessageDialog::new()
             .set_level(MessageLevel::Error)
             .set_title(title)
@@ -499,7 +515,7 @@ impl App {
 
     /// Asks to save unsaved changes. Returns false if the user cancelled.
     fn confirm_discard(&mut self) -> bool {
-        if !self.editor.is_dirty() {
+        if !self.editor.is_dirty() || self.automation {
             return true;
         }
         let mut d = MessageDialog::new()
@@ -570,7 +586,10 @@ impl App {
         self.redraw();
     }
 
-    fn save_target(&self, title: &str, ext: &str, filter: &str) -> Option<PathBuf> {
+    fn save_target(&mut self, title: &str, ext: &str, filter: &str) -> Option<PathBuf> {
+        if self.automation {
+            return self.next_path.take();
+        }
         let stem = self.path.as_ref().and_then(|p| p.file_stem()).map_or_else(
             || "Document".to_owned(),
             |s| s.to_string_lossy().into_owned(),
@@ -659,7 +678,12 @@ impl App {
         if let Some(w) = &self.window {
             d = d.set_parent(&**w);
         }
-        let Some(path) = d.pick_file() else { return };
+        let picked = if self.automation {
+            self.next_path.take()
+        } else {
+            d.pick_file()
+        };
+        let Some(path) = picked else { return };
         let ext = path
             .extension()
             .map(|e| e.to_string_lossy().to_lowercase())
@@ -694,6 +718,9 @@ impl App {
     }
 
     fn about(&self) {
+        if self.automation {
+            return;
+        }
         let mut d = MessageDialog::new().set_title("About ox-office").set_description(format!(
             "ox-office {}\n\nA fast, native .docx editor written in Rust.\nUnchanged parts of your documents are saved byte-for-byte.",
             env!("CARGO_PKG_VERSION")
@@ -881,18 +908,10 @@ impl App {
         let item = |id: &str, text: &str| MenuItem::with_id(id, text, true, None);
         self.spell_target = None;
         self.spell_suggestions.clear();
-        if self.spell_on {
-            let hit = self
-                .misspellings(pos)
-                .into_iter()
-                .find(|r| r.start <= pos.offset && pos.offset <= r.end);
-            if let Some(r) = hit
-                && let Some(text) = wp_edit::para(&self.file.doc, pos).map(|p| p.text.clone())
+        if self.spell_on
+            && let Some(sugg) = self.prepare_spell(pos)
+        {
             {
-                let word = text[r.clone()].to_owned();
-                let sugg = self
-                    .speller()
-                    .map_or_else(Vec::new, |s| s.suggest(&word, 6));
                 if sugg.is_empty() {
                     let _ = menu.append(&MenuItem::with_id(
                         "spell_none",
@@ -910,8 +929,6 @@ impl App {
                     &item("spell_add", "&Add to Dictionary"),
                     &PredefinedMenuItem::separator(),
                 ]);
-                self.spell_target = Some((pos.at(r.start), pos.at(r.end), word));
-                self.spell_suggestions = sugg;
             }
         }
         let _ = menu.append_items(&[
@@ -941,6 +958,25 @@ impl App {
                 }
             }
         }
+    }
+
+    /// If `pos` is in a misspelled word: remembers it for the spelling commands and returns
+    /// the suggestions.
+    fn prepare_spell(&mut self, pos: Pos) -> Option<Vec<String>> {
+        self.spell_target = None;
+        self.spell_suggestions.clear();
+        let r = self
+            .misspellings(pos)
+            .into_iter()
+            .find(|r| r.start <= pos.offset && pos.offset <= r.end)?;
+        let text = wp_edit::para(&self.file.doc, pos)?.text.clone();
+        let word = text[r.clone()].to_owned();
+        let sugg = self
+            .speller()
+            .map_or_else(Vec::new, |s| s.suggest(&word, 6));
+        self.spell_target = Some((pos.at(r.start), pos.at(r.end), word));
+        self.spell_suggestions = sugg.clone();
+        Some(sugg)
     }
 
     fn spell_command(&mut self, id: &str) {
@@ -1117,6 +1153,7 @@ impl App {
                         self.para_edit(ParaEdit::LineSpacing(s));
                     }
                 }
+                "spell_fix" => self.spell_command(id),
                 "table" => {
                     if let Some((r, c)) = value.split_once('x')
                         && let (Ok(r), Ok(c)) = (r.parse(), c.parse())
@@ -1590,6 +1627,11 @@ impl App {
             Some(_) => None,
             None => Some(Self::tracking_now()),
         };
+        // The setting is saved with the document (Word reopens it with tracking on/off).
+        self.file
+            .set_track_revisions(self.editor.tracking.is_some());
+        self.editor.mark_dirty();
+        self.update_title();
         self.flash(if self.editor.tracking.is_some() {
             "Track Changes on"
         } else {
@@ -2468,10 +2510,13 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         #[allow(unused_mut)]
+        // Under automation the window stays hidden and never takes focus.
         let mut attrs = Window::default_attributes()
             .with_title(APP)
             .with_inner_size(LogicalSize::new(1180.0, 860.0))
-            .with_min_inner_size(LogicalSize::new(400.0, 300.0));
+            .with_min_inner_size(LogicalSize::new(400.0, 300.0))
+            .with_visible(!self.automation)
+            .with_active(!self.automation);
         #[cfg(windows)]
         {
             use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
@@ -2527,6 +2572,10 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Menu(id) => self.command(&id, event_loop),
+            UserEvent::Automation(body, reply) => {
+                let r = self.automation(&body, event_loop);
+                let _ = reply.send(r);
+            }
         }
     }
 
@@ -2639,10 +2688,17 @@ impl ApplicationHandler<UserEvent> for App {
 
 fn main() {
     bench::start_clock();
-    let arg = std::env::args_os()
-        .nth(1)
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("OX_DOC").map(PathBuf::from));
+    let automation_port = automation::port_from_env();
+    let mut args = std::env::args_os().skip(1);
+    let mut arg = None;
+    while let Some(a) = args.next() {
+        if a == "--automation" {
+            args.next();
+        } else if arg.is_none() {
+            arg = Some(PathBuf::from(a));
+        }
+    }
+    let arg = arg.or_else(|| std::env::var_os("OX_DOC").map(PathBuf::from));
     let engine = Engine::new();
     let (file, path, open_error) = match arg {
         Some(p) => match wp_docx::open(&p) {
@@ -2656,6 +2712,7 @@ fn main() {
         None => (wp_docx::blank().expect("blank document"), None, None),
     };
     let mut app = App::new(engine, file, path);
+    app.automation = automation_port.is_some();
     if let Some(msg) = open_error {
         app.error("Couldn't open document", msg);
     }
@@ -2663,6 +2720,9 @@ fn main() {
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
         .expect("event loop");
+    if let Some(port) = automation_port {
+        automation::serve(port, event_loop.create_proxy());
+    }
     let proxy: Mutex<EventLoopProxy<UserEvent>> = Mutex::new(event_loop.create_proxy());
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
         let _ = proxy

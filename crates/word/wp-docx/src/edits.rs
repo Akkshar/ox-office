@@ -33,6 +33,9 @@ pub struct PackageEdits {
     pub(crate) numbering_part: Option<String>,
     /// Existing comments part, and Word's companion parts (commentsExtended, …).
     pub(crate) comments_part: Option<String>,
+    /// The settings part, and the track-changes setting to write into it.
+    pub(crate) settings_part: Option<String>,
+    pub(crate) track_revisions: Option<bool>,
     pub(crate) comment_side_parts: Vec<String>,
     pub(crate) added_comments: Vec<i64>,
     pub(crate) removed_comments: Vec<i64>,
@@ -266,6 +269,65 @@ impl DocxFile {
         id
     }
 
+    /// Turns the document's track-changes setting (`w:trackRevisions`) on or off.
+    pub fn set_track_revisions(&mut self, on: bool) {
+        self.edits.track_revisions = Some(on);
+    }
+
+    /// `settings.xml` with `w:trackRevisions` set as requested, if that changes it.
+    fn settings_part(&mut self, e: &PackageEdits) -> Option<(String, Vec<u8>)> {
+        let on = e.track_revisions?;
+        let part = e.settings_part.clone()?;
+        let mut xml = String::from_utf8_lossy(&self.package.read_part(&part).ok()?).into_owned();
+        let has = find_tag(&xml, "trackRevisions").is_some();
+        if on == has {
+            return None;
+        }
+        if on {
+            // CT_Settings order: trackRevisions comes before these.
+            const AFTER: &[&str] = &[
+                "doNotTrackMoves",
+                "doNotTrackFormatting",
+                "documentProtection",
+                "autoFormatOverride",
+                "styleLockTheme",
+                "styleLockQFSet",
+                "defaultTabStop",
+                "autoHyphenation",
+                "consecutiveHyphenLimit",
+                "hyphenationZone",
+                "doNotHyphenateCaps",
+                "showEnvelope",
+                "summaryLength",
+                "clickAndTypeStyle",
+                "defaultTableStyle",
+                "evenAndOddHeaders",
+                "characterSpacingControl",
+                "compat",
+                "docVars",
+                "rsids",
+                "mathPr",
+                "themeFontLang",
+                "clrSchemeMapping",
+                "shapeDefaults",
+                "decimalSymbol",
+                "listSeparator",
+            ];
+            let prefix = xml
+                .find(":settings")
+                .and_then(|i| xml[..i].rfind('<').map(|lt| xml[lt + 1..i].to_owned()))
+                .unwrap_or_else(|| "w".to_owned());
+            let el = format!("<{prefix}:trackRevisions/>");
+            match AFTER.iter().filter_map(|n| find_tag(&xml, n)).min() {
+                Some(at) => xml.insert_str(at, &el),
+                None => insert_before_last(&mut xml, ":settings>", &el),
+            }
+        } else {
+            crate::comments::remove_elements(&mut xml, "trackRevisions", |_| true);
+        }
+        Some((part, xml.into_bytes()))
+    }
+
     /// Bytes of a part added while editing (e.g. a newly inserted picture).
     pub(crate) fn added_part(&self, part: &str) -> Option<&[u8]> {
         self.edits
@@ -280,6 +342,9 @@ impl DocxFile {
         let mut out = vec![(self.main_part.clone(), self.doc.to_document_xml())];
         let mut e = self.edits.clone();
         self.comment_parts(&mut e, &mut out)?;
+        if let Some(settings) = self.settings_part(&e) {
+            out.push(settings);
+        }
         for (p, b) in &e.new_parts {
             out.push((p.clone(), b.clone()));
         }

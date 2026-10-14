@@ -112,6 +112,7 @@ pub fn from_package(mut package: Package) -> Result<DocxFile> {
                 doc.theme = t;
             }
         } else if ty.ends_with(REL_SETTINGS) {
+            edits.settings_part = Some(rel.target.clone());
             if let Ok(s) = parts::parse_settings(&bytes) {
                 doc.settings = s;
             }

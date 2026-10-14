@@ -9,6 +9,9 @@ use winit::window::Window;
 pub struct CpuSurface {
     surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
     size: (u32, u32),
+    /// Keep a copy of the next frame (for automation screenshots).
+    pub capture_next: bool,
+    pub captured: Option<Vec<u32>>,
 }
 
 impl CpuSurface {
@@ -18,6 +21,8 @@ impl CpuSurface {
         CpuSurface {
             surface,
             size: (1, 1),
+            capture_next: false,
+            captured: None,
         }
     }
 
@@ -42,6 +47,9 @@ impl CpuSurface {
             width,
             height,
         });
+        if std::mem::take(&mut self.capture_next) {
+            self.captured = Some(buf.to_vec());
+        }
         buf.present().expect("present");
     }
 }
