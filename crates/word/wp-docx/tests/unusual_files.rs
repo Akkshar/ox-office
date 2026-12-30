@@ -543,6 +543,27 @@ fn indented(attribute: &str) -> bool {
     true
 }
 
+/// `<w:body/>` says the same as `<w:body></w:body>`, and was refused.
+#[test]
+fn a_body_in_one_tag_can_be_edited() {
+    let w = W.replace("xmlns:w", "xmlns");
+    for (xml, name) in [
+        (format!("<w:document {W}><w:body/></w:document>"), "w:body"),
+        (
+            format!("<w:document {W}>\n<w:body w:x='/>'\n/>\n</w:document>\n"),
+            "w:body",
+        ),
+        (format!("<document {w}><body/></document>"), "body"),
+    ] {
+        let mut file = open(&xml, &[]).unwrap();
+        assert!(file.doc.body.is_empty());
+        assert_eq!(document_xml(&reopened(&mut file)), xml);
+        let saved = edited(&xml, &[], insert("ab"));
+        assert_eq!(texts(&saved.doc.body), ["ab"]);
+        assert!(document_xml(&saved).contains(&format!("</{name}>")));
+    }
+}
+
 /// Attributes are written again when their element changes.
 #[test]
 fn attributes_survive_a_change_of_their_element() {

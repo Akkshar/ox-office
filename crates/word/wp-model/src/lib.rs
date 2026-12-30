@@ -679,9 +679,9 @@ pub struct Document {
     pub settings: Settings,
     /// Section properties of the last section (`w:body/w:sectPr`).
     pub final_section: SectionProps,
-    /// Bytes of `document.xml` before the first body block (through `<w:body>`).
+    /// Bytes of `document.xml` before the first body block (through `<w:body>` or `<w:body/>`).
     pub xml_prefix: Vec<u8>,
-    /// Bytes from the final `w:sectPr` (or `</w:body>`) to the end.
+    /// Bytes from the final `w:sectPr` (or `</w:body>`, or after `<w:body/>`) to the end.
     pub xml_suffix: Vec<u8>,
     /// The prefix bound to the WordprocessingML namespace (almost always `w`).
     pub w_prefix: String,
@@ -729,9 +729,19 @@ impl Document {
             }
             _ => out.extend_from_slice(&self.xml_prefix),
         }
+        // `<w:body/>` becomes a start tag, and gets an end tag.
+        let mut end = Vec::new();
+        if !self.body.is_empty() && out.ends_with(b"/>") {
+            out.truncate(out.len() - 2);
+            let name = out.iter().rposition(|b| *b == b'<').map_or(0, |i| i + 1);
+            let name = out[name..].split(u8::is_ascii_whitespace).next();
+            end = [b"</", name.unwrap_or_default(), b">"].concat();
+            out.push(b'>');
+        }
         for b in &self.body {
             xml::write_block(b, &self.w_prefix, &mut out);
         }
+        out.extend_from_slice(&end);
         out.extend_from_slice(&self.xml_suffix);
         out
     }

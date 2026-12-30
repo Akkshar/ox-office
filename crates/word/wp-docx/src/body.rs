@@ -70,6 +70,13 @@ pub fn parse_document(xml: &[u8]) -> Result<Body> {
                     reader.read_to_end(e.name()).map_err(Error::Xml)?;
                 }
             }
+            // `<w:body/>`: opened when something is written into it.
+            Event::Empty(e) if depth == 1 && e.local_name().into_inner() == "body" => {
+                tree::attributes(&e)?;
+                prefix_end = Some(pos);
+                suffix_start = pos;
+                break;
+            }
             Event::Start(e) if depth == 2 => {
                 reader.read_to_end(e.name()).map_err(Error::Xml)?;
                 let end = reader.buffer_position() as usize;
