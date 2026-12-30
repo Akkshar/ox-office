@@ -5,6 +5,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::revision::{RevKind, revision_of};
 use crate::{Child, MarkerKind, ObjectKind, Paragraph, Raw};
 
 impl Paragraph {
@@ -19,18 +20,28 @@ impl Paragraph {
         let mut pos = 0usize;
         let mut ends_here = None; // run with start < at <= end
         let mut starts_here = None; // run with start == at
-        let mut insert_index = self.children.len();
+        let mut open = Vec::new(); // containers around the child: is it a deletion?
+        let mut format = (self.mark_props.clone(), self.mark_rpr_raw.clone());
         for (i, c) in self.children.iter().enumerate() {
             let len = c.text_len() as usize;
-            if let Child::Run { .. } = c {
-                if pos < at && at <= pos + len {
+            if let Child::Marker { raw, kind } = c {
+                match kind {
+                    MarkerKind::Open => open.push(is_deletion(raw)),
+                    MarkerKind::Close => drop(open.pop()),
+                    MarkerKind::Empty => {}
+                }
+            }
+            if let Child::Run { props, rpr_raw, .. } = c {
+                if open.contains(&true) {
+                    // Never extended, or the new text would count as deleted.
+                    if pos <= at && at <= pos + len {
+                        format = (props.clone(), rpr_raw.clone());
+                    }
+                } else if pos < at && at <= pos + len {
                     ends_here = Some(i);
                 } else if pos == at && starts_here.is_none() {
                     starts_here = Some(i);
                 }
-            }
-            if pos >= at && len > 0 && insert_index == self.children.len() {
-                insert_index = i;
             }
             pos += len;
         }
@@ -43,14 +54,40 @@ impl Paragraph {
             None => {
                 let run = Child::Run {
                     len: add,
-                    props: self.mark_props.clone(),
-                    rpr_raw: self.mark_rpr_raw.clone(),
+                    props: format.0,
+                    rpr_raw: format.1,
                 };
-                self.children.insert(insert_index, run);
+                let i = self.boundary_for_new(at);
+                self.children.insert(i, run);
             }
         }
         self.text.insert_str(at, s);
         self.source = None;
+    }
+
+    /// Like `boundary`, but outside any deletion, which is split if need be.
+    pub(crate) fn boundary_for_new(&mut self, at: usize) -> usize {
+        let i = self.boundary(at);
+        let mut open = Vec::new();
+        for (n, c) in self.children[..i].iter().enumerate() {
+            if let Child::Marker { raw, kind } = c {
+                match kind {
+                    MarkerKind::Open => open.push((n, is_deletion(raw))),
+                    MarkerKind::Close => drop(open.pop()),
+                    MarkerKind::Empty => {}
+                }
+            }
+        }
+        let Some(&(first, _)) = open.iter().find(|(_, deletion)| *deletion) else {
+            return i;
+        };
+        if self.children[first..i].iter().all(|c| c.text_len() == 0) {
+            return first;
+        }
+        let (close, reopen) = balance_markers(&self.children[first..i]);
+        let new = i + close.len();
+        self.children.splice(i..i, close.into_iter().chain(reopen));
+        new
     }
 
     /// Deletes the byte range. Objects inside the range are removed; markers are kept.
@@ -229,6 +266,10 @@ pub fn balance_markers(children: &[Child]) -> (Vec<Child>, Vec<Child>) {
         })
         .collect();
     (close, reopen)
+}
+
+fn is_deletion(open_tag: &[u8]) -> bool {
+    matches!(revision_of(open_tag), Some((RevKind::Deleted, _)))
 }
 
 /// `<w:hyperlink r:id="x">` -> `</w:hyperlink>`.

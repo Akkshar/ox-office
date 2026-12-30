@@ -643,7 +643,7 @@ impl Paragraph {
         if text.is_empty() {
             return;
         }
-        let i = self.boundary(at);
+        let i = self.boundary_for_new(at);
         self.children.insert(
             i,
             Child::Run {
@@ -659,7 +659,7 @@ impl Paragraph {
 
     /// Inserts an inline object (e.g. a picture run) at `at`.
     pub fn insert_object(&mut self, at: usize, raw: Raw, kind: ObjectKind) {
-        let i = self.boundary(at);
+        let i = self.boundary_for_new(at);
         if !matches!(kind, ObjectKind::Hidden) {
             self.text.insert(at, OBJECT);
         }

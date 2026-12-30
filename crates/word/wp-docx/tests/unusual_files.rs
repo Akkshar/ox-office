@@ -360,3 +360,32 @@ fn a_deletion_without_deleted_text_elements() {
         assert_eq!(texts(&file.doc.body), [format!("[{text}]z")]);
     }
 }
+
+/// Text typed next to a deletion was saved inside it, so accepting the changes dropped it.
+#[test]
+fn text_typed_next_to_a_deletion_is_kept() {
+    let deleted = "<w:r><w:delText>abc</w:delText></w:r>";
+    let xml = document(&format!(
+        r#"<w:p><w:del w:id="1" w:author="A">{deleted}{deleted}</w:del><w:r><w:t>z</w:t></w:r></w:p>"#
+    ));
+    for tracked in [false, true] {
+        for deletions_before in [0, 1, 2] {
+            let mut saved = edited(&xml, &[], |e, f| {
+                if tracked {
+                    track(e);
+                }
+                e.sel = Selection::caret(wp_edit::Pos::body(
+                    0,
+                    deletions_before * '\u{fffc}'.len_utf8(),
+                ));
+                e.insert(&mut f.doc, "x").unwrap();
+            });
+            Editor::new().resolve_all(&mut saved.doc, true).unwrap();
+            assert_eq!(
+                texts(&saved.doc.body),
+                ["xz"],
+                "after {deletions_before} deletions"
+            );
+        }
+    }
+}

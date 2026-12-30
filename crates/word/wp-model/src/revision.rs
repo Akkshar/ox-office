@@ -261,7 +261,8 @@ impl Paragraph {
                     stack.pop();
                 }
                 Child::Run { .. } => {
-                    let inside = stack.last() == Some(&Some(RevKind::Inserted));
+                    let inside = stack.last() == Some(&Some(RevKind::Inserted))
+                        && !stack.contains(&Some(RevKind::Deleted));
                     if pos < at && at <= pos + len {
                         return inside;
                     }
@@ -286,7 +287,7 @@ impl Paragraph {
             return;
         }
         let (props, rpr_raw) = self.run_format_at(at);
-        let i = self.boundary(at);
+        let i = self.boundary_for_new(at);
         let close = Arc::from(format!("</{w}:ins>").into_bytes());
         self.children.splice(
             i..i,
