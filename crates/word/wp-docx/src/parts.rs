@@ -179,6 +179,9 @@ pub fn parse_numbering(xml: &[u8]) -> Result<Numbering> {
                 .attr("ilvl")
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(levels.len());
+            if ilvl > 8 {
+                continue;
+            }
             if ilvl >= levels.len() {
                 levels.resize(ilvl + 1, level.clone());
             }

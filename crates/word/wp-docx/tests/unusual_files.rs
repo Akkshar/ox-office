@@ -1,0 +1,144 @@
+//! Files that are damaged, or unusual but valid. A valid one has to survive an edit and a save;
+//! a damaged one is refused when it is opened, not when the user saves.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use ox_opc::Package;
+use wp_docx::DocxFile;
+use wp_edit::{Editor, Selection};
+use wp_model::{Block, ObjectKind, Paragraph};
+
+const W: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+const RELS: &str = r#"xmlns="http://schemas.openxmlformats.org/package/2006/relationships""#;
+const OFFICE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const TYPES: &str = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/></Types>"#;
+const AB: &str = "<w:p><w:r><w:t>ab</w:t></w:r></w:p>";
+
+fn document(body: &str) -> String {
+    format!("<w:document {W}><w:body>{body}</w:body></w:document>")
+}
+
+fn relationship(id: &str, kind: &str, target: &str) -> String {
+    format!(r#"<Relationship Id="{id}" Type="{OFFICE}/{kind}" Target="{target}"/>"#)
+}
+
+/// `parts` holds the relationship type and the XML of each supporting part.
+fn open(document: &str, parts: &[(&str, &str)]) -> wp_docx::Result<DocxFile> {
+    let all: String = parts
+        .iter()
+        .map(|(kind, _)| relationship(kind, kind, &format!("{kind}.xml")))
+        .collect();
+    let rels = format!("<Relationships {RELS}>{all}</Relationships>");
+    open_with(document, &rels, parts)
+}
+
+fn open_with(document: &str, rels: &str, parts: &[(&str, &str)]) -> wp_docx::Result<DocxFile> {
+    let main = relationship("rId1", "officeDocument", "word/document.xml");
+    let main = format!("<Relationships {RELS}>{main}</Relationships>");
+    let names: Vec<_> = parts.iter().map(|p| format!("word/{}.xml", p.0)).collect();
+    let mut all = vec![
+        ("[Content_Types].xml", TYPES.as_bytes()),
+        ("_rels/.rels", main.as_bytes()),
+        ("word/_rels/document.xml.rels", rels.as_bytes()),
+        ("word/document.xml", document.as_bytes()),
+    ];
+    all.extend(
+        names
+            .iter()
+            .zip(parts)
+            .map(|(n, p)| (n.as_str(), p.1.as_bytes())),
+    );
+    wp_docx::from_package(Package::build(&all)?)
+}
+
+/// What the user sees: one string for each paragraph, with deleted text in brackets.
+fn texts(blocks: &[Block]) -> Vec<String> {
+    let mut out = Vec::new();
+    for b in blocks {
+        match b {
+            Block::Para(p) => out.push(shown(p)),
+            Block::Table(t) => {
+                let cells = t.rows.iter().flat_map(|r| &r.cells);
+                cells.for_each(|c| out.extend(texts(&c.blocks)));
+            }
+            Block::Group { blocks, .. } => out.extend(texts(blocks)),
+            Block::Raw(_) => {}
+        }
+    }
+    out
+}
+
+fn shown(p: &Paragraph) -> String {
+    let mut text = p.text.clone();
+    let objects: Vec<_> = p.objects().collect();
+    for (at, kind) in objects.into_iter().rev() {
+        let shown = match kind {
+            ObjectKind::Deleted { text, .. } => format!("[{text}]"),
+            ObjectKind::PageField { cached, .. } => format!("#{cached}"),
+            _ => continue,
+        };
+        text.replace_range(at..at + '\u{fffc}'.len_utf8(), &shown);
+    }
+    text
+}
+
+/// Saves the document and opens the saved file, which has to show the same.
+fn reopened(file: &mut DocxFile) -> DocxFile {
+    static FILES: AtomicU32 = AtomicU32::new(0);
+    let n = FILES.fetch_add(1, Ordering::Relaxed);
+    let name = format!("ox-unusual-{}-{n}.docx", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    file.save_as(&path).unwrap();
+    let saved = wp_docx::open(&path);
+    std::fs::remove_file(&path).unwrap();
+    let mut saved = saved.expect("the saved file is damaged");
+    let xml = saved.package.read_part("/word/document.xml").unwrap();
+    let control = |b: &u8| *b < b' ' && !b"\t\r\n".contains(b);
+    assert!(!xml.iter().any(control), "a control character in the XML");
+    assert_eq!(texts(&saved.doc.body), texts(&file.doc.body));
+    saved
+}
+
+/// Opens a file, edits it with the caret at the start, and saves it. Returns the saved file.
+/// Undo has to lead back to the bytes the file came with.
+fn edited(
+    document: &str,
+    parts: &[(&str, &str)],
+    edit: impl FnOnce(&mut Editor, &mut DocxFile),
+) -> DocxFile {
+    let mut file = open(document, parts).unwrap();
+    let original = file.doc.to_document_xml();
+    let mut e = Editor::new();
+    e.sel = Selection::caret(Editor::first_pos(&file.doc));
+    edit(&mut e, &mut file);
+    assert!(e.can_undo(), "nothing was edited");
+    let saved = reopened(&mut file);
+    while e.undo(&mut file.doc).is_some() {}
+    assert!(
+        file.doc.to_document_xml() == original,
+        "undo left something"
+    );
+    saved
+}
+
+fn insert(text: &str) -> impl FnOnce(&mut Editor, &mut DocxFile) + '_ {
+    move |e, f| {
+        e.insert(&mut f.doc, text).unwrap();
+    }
+}
+
+#[test]
+fn a_sound_document_survives_an_edit() {
+    let saved = edited(&document(AB), &[], insert("x"));
+    assert_eq!(texts(&saved.doc.body), ["xab"]);
+}
+
+/// Word has nine list levels. The number of a level sized a vector, whatever the file said.
+#[test]
+fn a_list_level_beyond_the_ninth_is_ignored() {
+    let numbering = format!(
+        r#"<w:numbering {W}><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="1"/><w:lvl w:ilvl="1000"/></w:abstractNum></w:numbering>"#
+    );
+    let file = open(&document(AB), &[("numbering", &numbering)]).unwrap();
+    assert_eq!(file.doc.numbering.abstracts[&0].len(), 2);
+}
