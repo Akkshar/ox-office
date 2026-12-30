@@ -5792,10 +5792,12 @@ version = "0.0.1"
 dependencies = [
  "ox-display",
  "ox-fonts",
+ "ox-opc",
  "ox-text",
  "rayon",
  "serde_json",
  "wp-docx",
+ "wp-edit",
  "wp-model",
 ]
 
