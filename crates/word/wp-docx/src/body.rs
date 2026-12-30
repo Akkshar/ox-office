@@ -42,7 +42,7 @@ pub fn parse_document(xml: &[u8]) -> Result<Body> {
         match event {
             Event::Start(e) if depth == 0 => {
                 // The root element declares the namespaces fragments rely on.
-                for a in e.attributes().flatten() {
+                for a in tree::attributes(&e)? {
                     let key = a.key.into_inner();
                     let value = a.value.to_string();
                     if let Some(p) = key.strip_prefix("xmlns:") {
@@ -62,6 +62,7 @@ pub fn parse_document(xml: &[u8]) -> Result<Body> {
                 depth = 1;
             }
             Event::Start(e) if depth == 1 => {
+                tree::attributes(&e)?;
                 if e.local_name().into_inner() == "body" {
                     prefix_end = Some(pos);
                     depth = 2;

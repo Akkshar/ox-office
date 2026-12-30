@@ -546,3 +546,31 @@ fn attributes_survive_a_change_of_their_element() {
         assert!(!indented(damaged), "{damaged} was accepted");
     }
 }
+
+/// A damaged tag was read as an element with an odd name, and its content was lost.
+#[test]
+fn damaged_names_are_refused() {
+    let with = |root: &str, inner: &str| {
+        let xml = document(&format!("<w:p><w:r><w:t>a</w:t>{inner}</w:r></w:p>"));
+        open(&xml.replacen(W, &format!("{W} {root}"), 1), &[]).is_ok()
+    };
+    for sound in ["", "xmlns:v='x' v:b=''", "xmlns:é-1._='x' é-1._:b=''"] {
+        assert!(with(sound, "<w:noBreakHyphen/>"), "{sound} was refused");
+    }
+    for damaged in [
+        "x",
+        "x=3",
+        "x='' x=''",
+        "xmlns:w:w='x'",
+        "xmlns:='x'",
+        "xmlns:1='x'",
+    ] {
+        assert!(!with(damaged, ""), "{damaged} was accepted");
+    }
+    for damaged in ["w:noBreakHyphen/½w:x", "w:t:t", "w:", ":t", "w:t\"\"", "1"] {
+        assert!(
+            !with("", &format!("<{damaged}/>")),
+            "{damaged} was accepted"
+        );
+    }
+}

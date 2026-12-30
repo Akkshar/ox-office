@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use quick_xml::events::{BytesStart, Event};
+use quick_xml::events::{BytesStart, Event, attributes::Attribute};
 use quick_xml::{Reader, XmlVersion};
 
 use crate::{Error, Result};
@@ -167,15 +167,38 @@ pub fn parse(src: &[u8], scope: &NsMap) -> Result<Node> {
     }
 }
 
+/// The attributes of a start tag, or an error if the tag's name or an attribute is damaged.
+pub fn attributes<'a>(e: &'a BytesStart<'_>) -> Result<Vec<Attribute<'a>>> {
+    if !is_name(e.name().into_inner()) {
+        return Err(Error::Malformed("damaged element name"));
+    }
+    e.attributes()
+        .map(|a| match a {
+            Ok(a) if is_name(a.key.into_inner()) => Ok(a),
+            Ok(_) => Err(Error::Malformed("damaged attribute name")),
+            Err(e) => Err(Error::Xml(e.into())),
+        })
+        .collect()
+}
+
+/// `local` or `prefix:local`. Any letter outside ASCII passes, so this never refuses a sound name.
+fn is_name(name: &str) -> bool {
+    let sound = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '.'))
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_') || !c.is_ascii())
+    };
+    let (prefix, local) = name.split_once(':').unwrap_or(("x", name));
+    sound(prefix) && sound(local)
+}
+
 fn open(e: &BytesStart<'_>, scope: &NsMap, start: usize, tag_end: usize) -> Result<(Node, NsMap)> {
     let mut inner = scope.clone();
     let mut attrs = Vec::new();
-    for a in e.attributes() {
-        let a = a.map_err(|e| Error::Xml(e.into()))?;
+    for a in attributes(e)? {
         let key = a.key.into_inner();
-        if key.contains(['"', '\'', '<', '>', '/']) {
-            return Err(Error::Malformed("damaged attribute name"));
-        }
         let value = a
             .normalized_value(XmlVersion::Implicit1_0)
             .map(|v| v.into_owned())
