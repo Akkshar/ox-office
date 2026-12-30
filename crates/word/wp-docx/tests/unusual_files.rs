@@ -389,3 +389,26 @@ fn text_typed_next_to_a_deletion_is_kept() {
         }
     }
 }
+
+/// A document without links or parts of its own may have an empty relationships part.
+#[test]
+fn a_comment_is_added_to_a_file_with_empty_relationships() {
+    let prefixed = RELS.replace("xmlns", "xmlns:r");
+    for rels in [
+        format!("<Relationships {RELS}></Relationships>"),
+        format!("<Relationships {RELS}/>"),
+        format!("<?xml version=\"1.0\"?>\n<Relationships {RELS} />\n<!-- end -->"),
+        format!("<r:Relationships {prefixed}/>"),
+    ] {
+        let mut file = open_with(&document(AB), &rels, &[]).unwrap();
+        let mut e = Editor::new();
+        add_comment(&mut e, &mut file);
+        assert_eq!(reopened(&mut file).doc.comments.len(), 1, "{rels}");
+    }
+    for damaged in ["", "<Relationships>", "<!-- nothing -->"] {
+        assert!(
+            open_with(&document(AB), damaged, &[]).is_err(),
+            "{damaged:?}"
+        );
+    }
+}

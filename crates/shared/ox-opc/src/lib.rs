@@ -336,11 +336,24 @@ fn for_each_element(
         part: part.to_owned(),
         source: e,
     };
+    // Elements that are still open, and whether there was any.
+    let (mut open, mut any) = (0usize, false);
     loop {
-        match reader.read_event().map_err(err)? {
+        let event = reader.read_event().map_err(err)?;
+        match &event {
+            Event::Start(_) => open += 1,
+            Event::End(_) => open = open.saturating_sub(1),
+            _ => {}
+        }
+        match event {
             Event::Start(e) | Event::Empty(e) => {
+                any = true;
                 let attrs: Vec<Attribute<'_>> = e.attributes().filter_map(|a| a.ok()).collect();
                 f(e.local_name().into_inner(), &attrs);
+            }
+            Event::Eof if open > 0 || !any => {
+                let missing = quick_xml::errors::IllFormedError::MissingEndTag(part.to_owned());
+                return Err(err(missing.into()));
             }
             Event::Eof => return Ok(()),
             _ => {}

@@ -442,9 +442,21 @@ impl DocxFile {
 
 /// Inserts `text` before the last closing tag with the name in `suffix`, whatever its prefix
 /// (e.g. `":styles>"` matches `</w:styles>` and `</styles >`), and declares the namespace that
-/// `text` uses if the root doesn't.
+/// `text` uses if the root doesn't. An empty root (`<w:styles/>`) is opened up first.
 pub(crate) fn insert_before_last(xml: &mut String, suffix: &str, text: &str) {
     let local = suffix.trim_matches(['<', '/', ':', '>']);
+    let root = crate::parts::root_start(xml.as_bytes());
+    if let Some(end) = xml[root..].find("/>").map(|i| i + root)
+        && !xml[root..end].contains('>')
+        && let Some(name) = xml[root..end]
+            .trim_start_matches('<')
+            .split_whitespace()
+            .next()
+        && name.rsplit(':').next() == Some(local)
+    {
+        let opened = format!("></{name}>");
+        xml.replace_range(end..end + 2, &opened);
+    }
     let is_it = |i: &usize| {
         let name = xml[i + 2..].split('>').next().unwrap_or_default();
         name.trim_end().rsplit(':').next() == Some(local)
