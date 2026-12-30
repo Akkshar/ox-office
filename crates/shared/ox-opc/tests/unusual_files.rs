@@ -93,3 +93,15 @@ fn a_zip_with_owner_fields_can_be_saved() {
     let mut saved = Package::from_bytes(p.to_bytes(&[]).unwrap()).unwrap();
     assert_eq!(saved.read_part("/a.xml").unwrap(), b"<a/>");
 }
+
+/// The size in the zip is only a claim: reading must not reserve 4 GB for four bytes.
+#[test]
+fn a_part_that_claims_4_gb_is_refused() {
+    let liar = Entry {
+        size: Some(u32::MAX - 1),
+        ..entry("a.xml", b"<a/>")
+    };
+    let mut p = Package::from_bytes(zip(&[TYPES, liar])).unwrap();
+    let e = p.read_part("/a.xml").unwrap_err().to_string();
+    assert!(e.contains("too large"), "{e}");
+}

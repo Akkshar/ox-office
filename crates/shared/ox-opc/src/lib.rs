@@ -32,9 +32,14 @@ pub enum Error {
     },
     #[error("missing part {0}")]
     MissingPart(String),
+    #[error("part {0} is too large")]
+    PartTooLarge(String),
     #[error("package has no main document relationship")]
     NoMainDocument,
 }
+
+/// Largest part that is read, after inflating.
+const MAX_PART: u64 = 512 << 20;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -113,7 +118,11 @@ impl Package {
             .get(&part.to_ascii_lowercase())
             .ok_or_else(|| Error::MissingPart(part.to_owned()))?;
         let mut file = self.archive.by_index(index)?;
-        let mut buf = Vec::with_capacity(file.size() as usize);
+        if file.size() > MAX_PART {
+            return Err(Error::PartTooLarge(part.to_owned()));
+        }
+        // The size is only a claim, so reserve little and let the data prove it.
+        let mut buf = Vec::with_capacity(file.size().min(1 << 20) as usize);
         file.read_to_end(&mut buf)?;
         Ok(buf)
     }
