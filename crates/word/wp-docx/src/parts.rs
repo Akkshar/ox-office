@@ -70,15 +70,21 @@ fn root(xml: &[u8]) -> Result<Node> {
 }
 
 /// Offset of the root element, skipping the XML declaration, comments and a BOM.
-fn root_start(xml: &[u8]) -> usize {
+pub(crate) fn root_start(xml: &[u8]) -> usize {
     // Skip the XML declaration / BOM: parse from the first element.
     let start = xml.iter().position(|&b| b == b'<').unwrap_or(0);
     let mut at = start;
     while xml.get(at + 1) == Some(&b'?') || xml.get(at + 1) == Some(&b'!') {
+        // A comment may contain `>`, and tags.
+        let end: &[u8] = if xml[at..].starts_with(b"<!--") {
+            b"-->"
+        } else {
+            b">"
+        };
         let close = xml[at..]
-            .iter()
-            .position(|&b| b == b'>')
-            .map_or(xml.len(), |i| at + i + 1);
+            .windows(end.len())
+            .position(|w| w == end)
+            .map_or(xml.len(), |i| at + i + end.len());
         at = close + xml[close..].iter().position(|&b| b == b'<').unwrap_or(0);
     }
     at

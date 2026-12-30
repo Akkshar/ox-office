@@ -440,17 +440,51 @@ impl DocxFile {
     }
 }
 
-/// Inserts `text` before the closing tag that ends with `suffix` (e.g. `":styles>"` matches
-/// `</w:styles>`).
+/// Inserts `text` before the last closing tag with the name in `suffix`, whatever its prefix
+/// (e.g. `":styles>"` matches `</w:styles>` and `</styles >`), and declares the namespace that
+/// `text` uses if the root doesn't.
 pub(crate) fn insert_before_last(xml: &mut String, suffix: &str, text: &str) {
-    let Some(end) = xml.rfind(suffix) else { return };
-    let start = if suffix.starts_with("</") {
-        Some(end)
-    } else {
-        xml[..end].rfind("</")
+    let local = suffix.trim_matches(['<', '/', ':', '>']);
+    let is_it = |i: &usize| {
+        let name = xml[i + 2..].split('>').next().unwrap_or_default();
+        name.trim_end().rsplit(':').next() == Some(local)
     };
-    if let Some(start) = start {
-        xml.insert_str(start, text);
+    if let Some(at) = xml.rmatch_indices("</").map(|(i, _)| i).find(is_it) {
+        xml.insert_str(at, text);
+        declare(xml, local);
+    }
+}
+
+/// Our own elements have the prefix `w` in Word parts and none in package parts. Makes sure the
+/// root element, whose name is `part`, declares that.
+pub(crate) fn declare(xml: &mut String, part: &str) {
+    let (own_name, key, ns) = match part {
+        "Types" => (
+            part.to_owned(),
+            "xmlns",
+            "http://schemas.openxmlformats.org/package/2006/content-types",
+        ),
+        "Relationships" => (
+            part.to_owned(),
+            "xmlns",
+            "http://schemas.openxmlformats.org/package/2006/relationships",
+        ),
+        _ => (format!("w:{part}"), "xmlns:w", W_NS),
+    };
+    let root = crate::parts::root_start(xml.as_bytes());
+    let Some(name) = xml[root..].find([' ', '\t', '\r', '\n', '/', '>']) else {
+        return;
+    };
+    let at = root + name;
+    if xml[root..at].trim_start_matches('<') == own_name {
+        return; // Its prefix is ours, so it is declared.
+    }
+    let tag = xml[at..].split('>').next().unwrap_or_default();
+    if !tag
+        .split_whitespace()
+        .any(|a| a.split('=').next() == Some(key))
+    {
+        xml.insert_str(at, &format!(" {key}=\"{ns}\""));
     }
 }
 

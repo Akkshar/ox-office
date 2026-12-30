@@ -193,3 +193,28 @@ fn enter_in_a_link_without_text() {
     });
     assert_eq!(texts(&saved.doc.body), ["", "ab"]);
 }
+
+fn add_comment(e: &mut Editor, f: &mut DocxFile) {
+    let id = f.add_comment("A", "A", "2026-12-26T00:00:00Z", "A note");
+    e.anchor_comment(&mut f.doc, id).unwrap();
+}
+
+/// Every valid way to spell the root of the comments part. Some lost the new comment on saving.
+#[test]
+fn a_comment_is_added_whatever_the_root_looks_like() {
+    let bare = W.replace("xmlns:w", "xmlns");
+    let other = W.replace("xmlns:w", "xmlns:x");
+    for part in [
+        format!("<w:comments {W}></w:comments>"),
+        format!("<w:comments {W}></w:comments >"),
+        format!("<w:comments {W}/>"),
+        format!("<comments {bare}></comments>"),
+        format!("<comments {bare}/>"),
+        format!("<!-- <comments> --><x:comments\n {other}></x:comments>"),
+        format!("<!-- a > <b/> --><w:comments {W}></w:comments>"),
+    ] {
+        let saved = edited(&document(AB), &[("comments", &part)], add_comment);
+        assert_eq!(saved.doc.comments.len(), 1, "{part}");
+        assert_eq!(saved.doc.comments[0].text, "A note");
+    }
+}
