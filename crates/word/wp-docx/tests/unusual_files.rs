@@ -181,3 +181,15 @@ fn a_line_end_in_a_run_is_a_space() {
         assert_eq!(texts(&saved.doc.body), ["xone two"]);
     }
 }
+
+/// The end tag of the link was written before its start tag.
+#[test]
+fn enter_in_a_link_without_text() {
+    let saved = edited(&document(AB), &[], |e, f| {
+        let tag = wp_model::link_tag("w", None, Some("place"));
+        e.set_link(&mut f.doc, Some(tag), "x").unwrap();
+        e.delete(&mut f.doc, false).unwrap();
+        e.split(&mut f.doc).unwrap();
+    });
+    assert_eq!(texts(&saved.doc.body), ["", "ab"]);
+}

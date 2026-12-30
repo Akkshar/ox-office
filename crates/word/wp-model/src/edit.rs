@@ -106,6 +106,8 @@ impl Paragraph {
         let mut left = Vec::new();
         let mut right = Vec::new();
         let mut pos = 0usize;
+        // Containers that opened at the split point and went right. Their end goes there too.
+        let mut opened_right = 0;
         for c in std::mem::take(&mut self.children) {
             let len = c.text_len() as usize;
             let (s, e) = (pos, pos + len);
@@ -114,6 +116,7 @@ impl Paragraph {
                 // Zero-width at the split point: closers stay left, everything else goes right.
                 let goes_left = s < at
                     || (s == at
+                        && opened_right == 0
                         && matches!(
                             c,
                             Child::Marker {
@@ -124,6 +127,13 @@ impl Paragraph {
                 if goes_left {
                     left.push(c)
                 } else {
+                    if let Child::Marker { kind, .. } = &c {
+                        match kind {
+                            MarkerKind::Open => opened_right += 1,
+                            MarkerKind::Close => opened_right -= 1,
+                            MarkerKind::Empty => {}
+                        }
+                    }
                     right.push(c)
                 }
             } else if e <= at {
