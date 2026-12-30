@@ -412,3 +412,33 @@ fn a_comment_is_added_to_a_file_with_empty_relationships() {
         );
     }
 }
+
+/// The names of added parts started again at 1 each time a file was opened.
+#[test]
+fn a_picture_and_a_link_added_another_day_replace_nothing() {
+    let add = |f: &mut DocxFile, day: u8| {
+        // Only the size in the header is read: 8 x 8 pixels.
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x08\0\0\0\x08".to_vec();
+        png.push(day);
+        let (xml, kind) = f.add_picture(png, "png", 400.0).unwrap();
+        Editor::new()
+            .insert_object(&mut f.doc, xml.into(), kind)
+            .unwrap();
+        f.add_hyperlink(&format!("https://example.com/{day}"))
+    };
+    let mut file = open(&document(AB), &[]).unwrap();
+    let first = add(&mut file, 1);
+    let mut file = reopened(&mut file);
+    let second = add(&mut file, 2);
+    let mut file = reopened(&mut file);
+
+    let ids: Vec<_> = file.doc.image_parts.keys().cloned().collect();
+    let mut last: Vec<_> = ids
+        .iter()
+        .map(|id| *file.image_bytes(id).unwrap().last().unwrap())
+        .collect();
+    last.sort_unstable();
+    assert_eq!(last, [1, 2], "a picture was replaced");
+    assert_eq!(file.doc.hyperlinks[&first], "https://example.com/1");
+    assert_eq!(file.doc.hyperlinks[&second], "https://example.com/2");
+}

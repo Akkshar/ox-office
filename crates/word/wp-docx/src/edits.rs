@@ -119,9 +119,19 @@ pub(crate) fn dir_of(part: &str) -> &str {
 }
 
 impl DocxFile {
+    /// An id that no relationship of the document has yet, also none that an earlier session added.
     fn next_id(&mut self, prefix: &str) -> String {
-        self.edits.counter += 1;
-        format!("{prefix}{}", self.edits.counter)
+        let taken = self
+            .package
+            .relationships(&self.main_part)
+            .unwrap_or_default();
+        loop {
+            self.edits.counter += 1;
+            let id = format!("{prefix}{}", self.edits.counter);
+            if !taken.iter().any(|r| r.id == id) {
+                return id;
+            }
+        }
     }
 
     /// Makes sure paragraph style `id` exists, adding a built-in definition if needed.
@@ -219,9 +229,14 @@ impl DocxFile {
             h_pt *= max_width_pt / w_pt;
             w_pt = max_width_pt;
         }
-        let n = self.edits.new_parts.len() + 1;
-        let name = format!("oximage{n}.{ext}");
-        let part = format!("{}media/{name}", dir_of(&self.main_part));
+        let dir = dir_of(&self.main_part);
+        let taken =
+            |p: &str| self.package.has_part(p) || self.edits.new_parts.iter().any(|(n, _)| n == p);
+        let name = (1..)
+            .map(|n| format!("oximage{n}.{ext}"))
+            .find(|name| !taken(&format!("{dir}media/{name}")))
+            .ok_or("too many pictures")?;
+        let part = format!("{dir}media/{name}");
         if self.package.content_types().of(&part).is_none()
             && !self.edits.content_defaults.iter().any(|(e, _)| *e == ext)
         {
