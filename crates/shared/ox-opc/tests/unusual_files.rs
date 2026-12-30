@@ -105,3 +105,13 @@ fn a_part_that_claims_4_gb_is_refused() {
     let e = p.read_part("/a.xml").unwrap_err().to_string();
     assert!(e.contains("too large"), "{e}");
 }
+
+/// Saving copies every entry, so a damaged one has to stop the opening, not the saving.
+#[test]
+fn a_damaged_entry_stops_the_opening() {
+    let damaged = Entry {
+        damaged: true,
+        ..entry("a.xml", b"<a/>")
+    };
+    assert!(Package::from_bytes(zip(&[TYPES, damaged])).is_err());
+}

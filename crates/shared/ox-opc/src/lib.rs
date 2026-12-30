@@ -84,7 +84,11 @@ impl Package {
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
-        let archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+        // Saving copies every entry, so one that can't be copied must stop the opening.
+        for i in 0..archive.len() {
+            archive.by_index_raw(i)?.name()?;
+        }
         let entries = (0..archive.len())
             .filter_map(|i| {
                 let name = archive.name_for_index(i)?.ok()?;
