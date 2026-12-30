@@ -10,7 +10,7 @@ use wp_model::{
     TableProps, TableWidth, VMerge,
 };
 
-use crate::props::{hex_color, parse_ppr, parse_rpr, parse_sect, twips};
+use crate::props::{hex_color, number, parse_ppr, parse_rpr, parse_sect, twips};
 use crate::tree::{self, Node, Ns, NsMap, ns_of};
 use crate::{Error, Result};
 
@@ -450,7 +450,8 @@ fn drawing_kind(d: &Node) -> ObjectKind {
     let dim = |k: &str| {
         ext.and_then(|e| e.attr(k))
             .and_then(|v| v.parse::<f32>().ok())
-            .map_or(0.0, |v| v / EMU_PER_PT)
+            .filter(|v| v.is_finite())
+            .map_or(0.0, |v| (v / EMU_PER_PT).clamp(0.0, 50_000.0))
     };
     let (width_pt, height_pt) = (dim("cx"), dim("cy"));
     match inline.find(Ns::A, "blip").and_then(|b| b.attr("embed")) {
@@ -478,8 +479,8 @@ fn table_from_node(t: &Node, src: &[u8]) -> Table {
             match w.attr("type") {
                 Some("pct") => {
                     let pct = match v.strip_suffix('%') {
-                        Some(p) => p.parse::<f32>().unwrap_or(100.0) / 100.0,
-                        None => v.parse::<f32>().unwrap_or(5000.0) / 5000.0,
+                        Some(p) => number(p).unwrap_or(100.0) / 100.0,
+                        None => number(v).unwrap_or(5000.0) / 5000.0,
                     };
                     TableWidth::Percent(pct)
                 }
@@ -573,7 +574,7 @@ fn cell_from_node(tc: &Node, src: &[u8]) -> Cell {
             .and_then(|g| g.attr("val"))
             .and_then(|v| v.parse().ok())
             .unwrap_or(1)
-            .max(1),
+            .clamp(1, 1024),
         vmerge: match get("vMerge") {
             None => VMerge::None,
             Some(v) if v.attr("val") == Some("restart") => VMerge::Restart,

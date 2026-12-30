@@ -218,3 +218,36 @@ fn a_comment_is_added_whatever_the_root_looks_like() {
         assert_eq!(saved.doc.comments[0].text, "A note");
     }
 }
+
+/// "NaN" and "inf" are numbers to Rust, and a file may claim any size.
+#[test]
+fn sizes_are_numbers_that_can_be_laid_out() {
+    for value in ["NaN", "inf", "-inf", "1e30"] {
+        let xml = document(&format!(
+            r#"<w:p><w:pPr><w:spacing w:line="{value}"/><w:ind w:left="{value}"/></w:pPr><w:r><w:rPr><w:sz w:val="{value}"/></w:rPr><w:t>a</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="{value}" w:h="{value}"/></w:sectPr>"#
+        ));
+        let file = open(&xml, &[]).unwrap();
+        let all = format!("{:?} {:?}", file.doc.body, file.doc.final_section);
+        assert!(
+            !all.contains("NaN") && !all.contains("inf"),
+            "{value}: {all}"
+        );
+        assert!(file.doc.final_section.page_width.abs() < 1e5, "{value}");
+    }
+}
+
+/// These counts are used to reserve memory.
+#[test]
+fn counts_of_four_billion_are_limited() {
+    let cell = r#"<w:tc><w:tcPr><w:gridSpan w:val="4294967295"/></w:tcPr><w:p/></w:tc>"#;
+    let xml = document(&format!("<w:tbl><w:tr>{cell}</w:tr></w:tbl><w:p/>"));
+    let numbering = format!(
+        r#"<w:numbering {W}><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="4294967295"/></w:lvl></w:abstractNum></w:numbering>"#
+    );
+    let file = open(&xml, &[("numbering", &numbering)]).unwrap();
+    let Block::Table(t) = &file.doc.body[0] else {
+        panic!("not a table")
+    };
+    assert_eq!(t.rows[0].cells[0].span, 1024);
+    assert_eq!(file.doc.numbering.abstracts[&0][0].start, 32_767);
+}

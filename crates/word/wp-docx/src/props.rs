@@ -8,7 +8,13 @@ use wp_model::{
 use crate::tree::Node;
 
 pub fn twips(v: &str) -> Option<f32> {
-    v.trim().parse::<f32>().ok().map(|t| t / 20.0)
+    number(v).map(|t| t / 20.0)
+}
+
+/// A size that can be laid out: not `NaN` or `inf`, and at most about 17 m in twips.
+pub fn number(v: &str) -> Option<f32> {
+    let n = v.trim().parse::<f32>().ok().filter(|n| n.is_finite())?;
+    Some(n.clamp(-1e6, 1e6))
 }
 
 fn w_val<'a>(n: &'a Node, local: &str) -> Option<&'a str> {
@@ -88,9 +94,7 @@ pub fn parse_rpr(n: &Node) -> RunProps {
             .map(FontName::Theme)
             .or_else(|| f.attr("eastAsia").map(|s| FontName::Name(s.to_owned())));
     }
-    p.size_pt = w_val(n, "sz")
-        .and_then(|v| v.parse::<f32>().ok())
-        .map(|hp| hp / 2.0);
+    p.size_pt = w_val(n, "sz").and_then(number).map(|hp| hp / 2.0);
     p.bold = toggle(n, "b");
     p.italic = toggle(n, "i");
     p.underline = n
@@ -132,7 +136,7 @@ pub fn parse_ppr(n: &Node) -> ParaProps {
         p.space_after = s.attr("after").and_then(twips);
         p.before_auto = s.attr("beforeAutospacing").map(|v| v == "1" || v == "true");
         p.after_auto = s.attr("afterAutospacing").map(|v| v == "1" || v == "true");
-        if let Some(line) = s.attr("line").and_then(|v| v.parse::<f32>().ok()) {
+        if let Some(line) = s.attr("line").and_then(number) {
             p.line = Some(match s.attr("lineRule") {
                 Some("exact") => LineSpacing::Exact(line / 20.0),
                 Some("atLeast") => LineSpacing::AtLeast(line / 20.0),

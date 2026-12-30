@@ -65,6 +65,11 @@ pub fn parse_notes(xml: &[u8]) -> Result<HashMap<i64, Vec<wp_model::Block>>> {
         .collect())
 }
 
+/// First number of a list. Word allows up to 32767.
+fn list_start(v: &str) -> Option<u32> {
+    v.parse::<u32>().ok().map(|n| n.min(32_767))
+}
+
 fn root(xml: &[u8]) -> Result<Node> {
     tree::parse(&xml[root_start(xml)..], &NsMap::new())
 }
@@ -170,7 +175,7 @@ pub fn parse_numbering(xml: &[u8]) -> Result<Numbering> {
         for l in a.ws("lvl") {
             let val = |k: &str| l.w(k).and_then(|n| n.attr("val"));
             let level = NumLevel {
-                start: val("start").and_then(|v| v.parse().ok()).unwrap_or(1),
+                start: val("start").and_then(list_start).unwrap_or(1),
                 format: val("numFmt").map_or(NumFormat::Decimal, num_format),
                 text: val("lvlText").unwrap_or("").to_owned(),
                 suffix: match val("suff") {
@@ -213,7 +218,7 @@ pub fn parse_numbering(xml: &[u8]) -> Result<Numbering> {
             if let Some(s) = o
                 .w("startOverride")
                 .and_then(|s| s.attr("val"))
-                .and_then(|v| v.parse().ok())
+                .and_then(list_start)
             {
                 start_overrides.insert(lvl, s);
             }
