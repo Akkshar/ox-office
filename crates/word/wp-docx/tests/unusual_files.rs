@@ -142,3 +142,11 @@ fn a_list_level_beyond_the_ninth_is_ignored() {
     let file = open(&document(AB), &[("numbering", &numbering)]).unwrap();
     assert_eq!(file.doc.numbering.abstracts[&0].len(), 2);
 }
+
+/// The tree is walked and dropped recursively, so its depth needs a limit.
+#[test]
+fn a_thousand_nested_elements_are_refused() {
+    let nested = |n| "<w:sdt><w:sdtContent>".repeat(n) + &"</w:sdtContent></w:sdt>".repeat(n);
+    assert!(open(&document(&nested(50)), &[]).is_ok());
+    assert!(open(&document(&nested(500)), &[]).is_err());
+}

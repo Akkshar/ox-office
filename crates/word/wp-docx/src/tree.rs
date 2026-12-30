@@ -97,6 +97,9 @@ impl Node {
     }
 }
 
+/// Deepest nesting accepted. The tree is walked and dropped recursively.
+const MAX_DEPTH: usize = 256;
+
 /// Parses the first element of `src` (and everything inside it) into a tree.
 pub fn parse(src: &[u8], scope: &NsMap) -> Result<Node> {
     let mut reader = Reader::from_reader(src);
@@ -107,6 +110,9 @@ pub fn parse(src: &[u8], scope: &NsMap) -> Result<Node> {
         let event = reader.read_event().map_err(Error::Xml)?;
         let pos = reader.buffer_position() as usize;
         match event {
+            Event::Start(_) if stack.len() == MAX_DEPTH => {
+                return Err(Error::Malformed("elements nested too deeply"));
+            }
             Event::Start(e) => {
                 let (node, inner) = open(&e, &scope, start, pos);
                 stack.push((node, std::mem::replace(&mut scope, inner)));
