@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use ox_opc::Package;
 use wp_docx::DocxFile;
-use wp_edit::{Editor, Selection};
-use wp_model::{Block, ObjectKind, Paragraph};
+use wp_edit::{Change, Editor, Selection, Tracking};
+use wp_model::{Block, ObjectKind, ParaEdit, Paragraph, RunEdit, link_tag};
 
 const W: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
 const RELS: &str = r#"xmlns="http://schemas.openxmlformats.org/package/2006/relationships""#;
@@ -97,6 +97,10 @@ fn reopened(file: &mut DocxFile) -> DocxFile {
     assert!(!xml.iter().any(control), "a control character in the XML");
     assert_eq!(texts(&saved.doc.body), texts(&file.doc.body));
     saved
+}
+
+fn document_xml(file: &DocxFile) -> String {
+    String::from_utf8(file.doc.to_document_xml()).unwrap()
 }
 
 /// Opens a file, edits it with the caret at the start, and saves it. Returns the saved file.
@@ -405,7 +409,17 @@ fn a_comment_is_added_to_a_file_with_empty_relationships() {
         add_comment(&mut e, &mut file);
         assert_eq!(reopened(&mut file).doc.comments.len(), 1, "{rels}");
     }
-    for damaged in ["", "<Relationships>", "<!-- nothing -->"] {
+    // Without the right root there is no place for the new entry, and the comment was lost.
+    let sound = format!("<Relationships {RELS}/>");
+    let (before, after) = (format!("<b/>{sound}"), format!("{sound}<b/>"));
+    for damaged in [
+        "",
+        "<Relationships>",
+        "<!-- nothing -->",
+        "<b/>",
+        before.as_str(),
+        after.as_str(),
+    ] {
         assert!(
             open_with(&document(AB), damaged, &[]).is_err(),
             "{damaged:?}"
@@ -413,14 +427,17 @@ fn a_comment_is_added_to_a_file_with_empty_relationships() {
     }
 }
 
+/// Only the size in the header is read: 8 x 8 pixels.
+fn png(last: u8) -> Vec<u8> {
+    let header = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x08\0\0\0\x08";
+    [&header[..], &[last]].concat()
+}
+
 /// The names of added parts started again at 1 each time a file was opened.
 #[test]
 fn a_picture_and_a_link_added_another_day_replace_nothing() {
     let add = |f: &mut DocxFile, day: u8| {
-        // Only the size in the header is read: 8 x 8 pixels.
-        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x08\0\0\0\x08".to_vec();
-        png.push(day);
-        let (xml, kind) = f.add_picture(png, "png", 400.0).unwrap();
+        let (xml, kind) = f.add_picture(png(day), "png", 400.0).unwrap();
         Editor::new()
             .insert_object(&mut f.doc, xml.into(), kind)
             .unwrap();
@@ -536,6 +553,38 @@ fn indented(attribute: &str) -> bool {
     true
 }
 
+/// Without a declaration `<w:p>` isn't a paragraph, and an edit elsewhere must not make it one.
+#[test]
+fn an_undeclared_prefix_gets_no_meaning() {
+    let misspelled = W.replace("xmlns", "xmnsl");
+    for root in ["", misspelled.as_str()] {
+        let xml = format!("<w:document {root}><w:body>{AB}</w:body></w:document>");
+        assert_eq!(texts(&open(&xml, &[]).unwrap().doc.body), [""; 0]);
+        assert_eq!(texts(&edited(&xml, &[], insert("c")).doc.body), ["c"]);
+    }
+}
+
+/// `<w:body/>` says the same as `<w:body></w:body>`, and was refused.
+#[test]
+fn a_body_in_one_tag_can_be_edited() {
+    let w = W.replace("xmlns:w", "xmlns");
+    for (xml, name) in [
+        (format!("<w:document {W}><w:body/></w:document>"), "w:body"),
+        (
+            format!("<w:document {W}>\n<w:body w:x='/>'\n/>\n</w:document>\n"),
+            "w:body",
+        ),
+        (format!("<document {w}><body/></document>"), "body"),
+    ] {
+        let mut file = open(&xml, &[]).unwrap();
+        assert!(file.doc.body.is_empty());
+        assert_eq!(document_xml(&reopened(&mut file)), xml);
+        let saved = edited(&xml, &[], insert("ab"));
+        assert_eq!(texts(&saved.doc.body), ["ab"]);
+        assert!(document_xml(&saved).contains(&format!("</{name}>")));
+    }
+}
+
 /// Attributes are written again when their element changes.
 #[test]
 fn attributes_survive_a_change_of_their_element() {
@@ -572,5 +621,98 @@ fn damaged_names_are_refused() {
             !with("", &format!("<{damaged}/>")),
             "{damaged} was accepted"
         );
+    }
+}
+
+/// The format allows a document without a paragraph. It gets one with the first edit, not before,
+/// and loses it again with one undo.
+#[test]
+fn a_document_without_a_paragraph_can_be_edited() {
+    type Edit = fn(&mut Editor, &mut DocxFile) -> Option<Change>;
+    let edits: [(&str, Edit, &[&str]); 9] = [
+        ("text", |e, f| e.insert(&mut f.doc, "ab"), &["ab"]),
+        ("lines", |e, f| e.insert(&mut f.doc, "a\nb"), &["a", "b"]),
+        ("Enter", |e, f| e.split(&mut f.doc), &["", ""]),
+        (
+            "table",
+            |e, f| e.insert_table(&mut f.doc, 1, 1, 99.0, None),
+            &["", ""],
+        ),
+        (
+            "picture",
+            |e, f| {
+                let (xml, kind) = f.add_picture(png(1), "png", 400.0).unwrap();
+                e.insert_object(&mut f.doc, xml.into(), kind)
+            },
+            &["\u{fffc}"],
+        ),
+        (
+            "link",
+            |e, f| {
+                assert!(e.can_link(&f.doc, "ab") && !e.can_link(&f.doc, ""));
+                let id = f.add_hyperlink("https://example.com");
+                e.set_link(&mut f.doc, Some(link_tag("w", Some(&id), None)), "ab")
+            },
+            &["ab"],
+        ),
+        (
+            "comment",
+            |e, f| {
+                assert!(e.can_comment(&f.doc));
+                let id = f.add_comment("A", "A", "2026-01-01T00:00:00Z", "why?");
+                e.anchor_comment(&mut f.doc, id)
+            },
+            &[""],
+        ),
+        (
+            "style",
+            |e, f| e.format_paragraphs(&mut f.doc, ParaEdit::Style("Title".into())),
+            &[""],
+        ),
+        (
+            "tracked text",
+            |e, f| {
+                e.tracking = Some(Tracking {
+                    author: "A".into(),
+                    date: "2026-01-01T00:00:00Z".into(),
+                });
+                e.insert(&mut f.doc, "ab")
+            },
+            &["ab"],
+        ),
+    ];
+    let section = r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>"#;
+    let mark = r#"<w:bookmarkStart w:id="0" w:name="a"/><w:bookmarkEnd w:id="0"/>"#;
+    for (before, after) in [("", ""), ("", section), (mark, ""), (mark, section)] {
+        let original = document(&format!("{before}{after}"));
+        for (name, edit, expected) in edits {
+            let mut f = open(&original, &[]).unwrap();
+            let mut e = Editor::new();
+            e.sel = Selection::caret(Editor::first_pos(&f.doc));
+
+            // There is nothing here that these could change.
+            assert_eq!(e.insert(&mut f.doc, ""), None);
+            assert_eq!(e.delete(&mut f.doc, false), None);
+            assert_eq!(e.delete(&mut f.doc, true), None);
+            assert_eq!(e.format_runs(&mut f.doc, RunEdit::Clear), None);
+            assert!(!e.is_dirty());
+            assert_eq!(document_xml(&f), original, "before {name}");
+
+            let blocks = f.doc.body.len();
+            let c = edit(&mut e, &mut f).unwrap_or_else(|| panic!("{name} did nothing"));
+            assert_eq!((c.start, c.old_len), (blocks, 0), "{name}");
+            assert_eq!(f.doc.body.len(), blocks + c.new_len, "{name}");
+            assert_eq!(texts(&f.doc.body), expected, "{name}");
+            let xml = document_xml(&f);
+            assert!(xml.starts_with(&document(before).replace("</w:body></w:document>", "")));
+            assert!(xml.ends_with(&format!("{after}</w:body></w:document>")));
+            reopened(&mut f);
+
+            e.undo(&mut f.doc).unwrap();
+            assert!(!e.is_dirty() && !e.can_undo(), "{name}");
+            assert_eq!(document_xml(&f), original, "{name} undone");
+            e.redo(&mut f.doc).unwrap();
+            assert_eq!(document_xml(&f), xml, "{name} redone");
+        }
     }
 }

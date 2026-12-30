@@ -80,11 +80,21 @@ fn each_para_mut(b: &mut Block, f: &mut impl FnMut(&mut Paragraph) -> bool) {
 }
 
 impl Editor {
+    /// Whether [`Editor::anchor_comment`] can anchor a comment here. Ask before adding the
+    /// comment to the file.
+    pub fn can_comment(&self, doc: &Document) -> bool {
+        Self::lacks_paragraph(doc) || self.sel_editable(doc)
+    }
+
     /// Anchors comment `id` on the selection (a point comment for a caret).
     pub fn anchor_comment(&mut self, doc: &mut Document, id: i64) -> Option<Change> {
+        if Self::lacks_paragraph(doc) {
+            return self.with_paragraph(doc, |e, doc| e.anchor_comment(doc, id));
+        }
+        if !self.sel_editable(doc) {
+            return None;
+        }
         let (a, b) = self.sel.ordered();
-        para(doc, a)?;
-        para(doc, b)?;
         let w = doc.w_prefix.clone();
         Some(self.edit(doc, a.block..b.block + 1, Kind::Other, |doc, _| {
             if a.same_para(&b) {

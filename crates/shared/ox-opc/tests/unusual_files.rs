@@ -154,3 +154,11 @@ fn an_encrypted_entry_stops_the_opening() {
     };
     assert!(Package::from_bytes(zip(&[TYPES, secret])).is_err());
 }
+
+#[test]
+fn content_types_with_another_root_are_refused() {
+    for (types, sound) in [("<Types/>", true), ("<b/>", false), ("<Types/><b/>", false)] {
+        let file = zip(&[entry("[Content_Types].xml", types.as_bytes())]);
+        assert_eq!(Package::from_bytes(file).is_ok(), sound, "{types}");
+    }
+}

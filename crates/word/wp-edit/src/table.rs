@@ -42,6 +42,11 @@ impl Editor {
         width_pt: f32,
         style: Option<&str>,
     ) -> Option<Change> {
+        if Self::lacks_paragraph(doc) {
+            return self.with_paragraph(doc, |e, doc| {
+                e.insert_table(doc, rows, cols, width_pt, style)
+            });
+        }
         let at = self.sel.focus;
         if at.cell.is_some() {
             return None;

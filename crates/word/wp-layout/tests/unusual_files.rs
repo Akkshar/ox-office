@@ -4,7 +4,7 @@ use ox_opc::Package;
 use wp_docx::DocxFile;
 use wp_edit::{Change, Editor, Selection};
 use wp_layout::Engine;
-use wp_model::ParaEdit;
+use wp_model::{Document, ParaEdit};
 
 const W: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
 
@@ -18,6 +18,17 @@ fn open(body: &str) -> DocxFile {
         ("word/document.xml", document.as_bytes()),
     ]);
     wp_docx::from_package(package.unwrap()).unwrap()
+}
+
+/// The first page of the document as `engine` shows it now, and as it looks when it's opened.
+fn looks(engine: &mut Engine, doc: &Document) -> [String; 2] {
+    let mut fresh = Engine::new();
+    fresh.layout(doc);
+    [engine, &mut fresh].map(|engine| {
+        let drawn = engine.page_display(doc, 0).items;
+        let items = &engine.pages()[0].items;
+        format!("{} {items:?} {drawn:?}", engine.page_count())
+    })
 }
 
 /// The second paragraph names a style or list that only the edit to the first one defines.
@@ -46,12 +57,33 @@ fn a_style_or_list_that_is_defined_later() {
         let c = edit(&mut e, &mut file).unwrap();
         engine.splice(&file.doc, c.start, c.old_len, c.new_len);
 
-        let mut fresh = Engine::new();
-        fresh.layout(&file.doc);
-        let look = |engine: &mut Engine| {
-            let drawn = engine.page_display(&file.doc, 0).items;
-            format!("{:?} {drawn:?}", engine.pages()[0].items)
-        };
-        assert_eq!(look(&mut engine), look(&mut fresh), "{named}");
+        let [now, opened] = looks(&mut engine, &file.doc);
+        assert_eq!(now, opened, "{named}");
+    }
+}
+
+/// The first edit adds a paragraph to a document without one, and undo removes it.
+#[test]
+fn a_document_without_a_paragraph() {
+    let mark = r#"<w:bookmarkStart w:id="0" w:name="a"/><w:bookmarkEnd w:id="0"/>"#;
+    for body in ["", mark] {
+        let mut file = open(body);
+        let mut engine = Engine::new();
+        engine.layout(&file.doc);
+        let [empty, _] = looks(&mut engine, &file.doc);
+        let mut e = Editor::new();
+        let edits: [fn(&mut Editor, &mut Document) -> Option<Change>; 4] = [
+            |e, d| e.insert(d, "a\nb"),
+            |e, d| e.undo(d),
+            |e, d| e.redo(d),
+            |e, d| e.undo(d),
+        ];
+        for (i, edit) in edits.iter().enumerate() {
+            let c = edit(&mut e, &mut file.doc).unwrap();
+            engine.splice(&file.doc, c.start, c.old_len, c.new_len);
+            let [now, opened] = looks(&mut engine, &file.doc);
+            assert_eq!(now, opened, "edit {i} of {body:?}");
+            assert_eq!(now == empty, i % 2 == 1, "edit {i} of {body:?}");
+        }
     }
 }

@@ -1,6 +1,8 @@
 //! Adding, changing and removing hyperlinks.
 
-use wp_model::{Document, Link, Raw};
+use std::ops::Range;
+
+use wp_model::{Document, Link, Paragraph, Raw, link_tag};
 
 use crate::nav::{para, para_mut};
 use crate::{Change, Editor, Kind, Pos, Selection};
@@ -11,6 +13,16 @@ pub fn link_at(doc: &Document, p: Pos) -> Option<Link> {
 }
 
 impl Editor {
+    /// Whether [`Editor::set_link`] can add or change a link here. Ask before adding the link's
+    /// style and target to the file.
+    pub fn can_link(&self, doc: &Document, text: &str) -> bool {
+        if Self::lacks_paragraph(doc) {
+            return !text.is_empty();
+        }
+        let tag = link_tag(&doc.w_prefix, None, Some("x"));
+        self.linked(doc, Some(tag), text).is_some()
+    }
+
     /// Links the selection using `open_tag` (a `w:hyperlink` start tag), or removes links from
     /// it when `open_tag` is `None`. With a caret inside a link, that whole link is changed;
     /// with a caret elsewhere, `text` is inserted and linked. Returns `None` when nothing
@@ -21,6 +33,31 @@ impl Editor {
         open_tag: Option<Raw>,
         text: &str,
     ) -> Option<Change> {
+        if Self::lacks_paragraph(doc) {
+            return self.with_paragraph(doc, |e, doc| e.set_link(doc, open_tag, text));
+        }
+        let (a, _) = self.sel.ordered();
+        let (p, range) = self.linked(doc, open_tag, text)?;
+        Some(
+            self.edit(doc, a.block..a.block + 1, Kind::Other, |doc, sel| {
+                if let Some(x) = para_mut(doc, a) {
+                    *x = p;
+                }
+                *sel = Selection {
+                    anchor: a.at(range.start),
+                    focus: a.at(range.end),
+                };
+            }),
+        )
+    }
+
+    /// The selection's paragraph after [`Editor::set_link`], and the linked range in it.
+    fn linked(
+        &self,
+        doc: &Document,
+        open_tag: Option<Raw>,
+        text: &str,
+    ) -> Option<(Paragraph, Range<usize>)> {
         let (a, b) = self.sel.ordered();
         if !a.same_para(&b) {
             return None;
@@ -52,17 +89,7 @@ impl Editor {
                 }
             }
         }
-        Some(
-            self.edit(doc, a.block..a.block + 1, Kind::Other, |doc, sel| {
-                if let Some(x) = para_mut(doc, a) {
-                    *x = p;
-                }
-                *sel = Selection {
-                    anchor: a.at(range.start),
-                    focus: a.at(range.end),
-                };
-            }),
-        )
+        Some((p, range))
     }
 }
 
@@ -70,7 +97,6 @@ impl Editor {
 mod tests {
     use super::*;
     use crate::tests::{doc, texts};
-    use wp_model::link_tag;
 
     #[test]
     fn add_change_remove_link() {
@@ -102,5 +128,30 @@ mod tests {
         assert!(link_at(&d, Pos::body(0, 2)).is_some());
         e.undo(&mut d).unwrap();
         assert!(link_at(&d, Pos::body(0, 18)).is_some());
+    }
+
+    #[test]
+    fn can_link_says_what_set_link_will_do() {
+        let link = || Some(link_tag("w", Some("rId1"), None));
+        let sel = |a, b| Selection {
+            anchor: a,
+            focus: b,
+        };
+        let caret = |p| sel(p, p);
+        let (one, two) = (Pos::body(0, 1), Pos::body(1, 1));
+        for (sel, text, expected) in [
+            (sel(one, Pos::body(0, 3)), "", true),
+            (sel(one, two), "x.com", false),
+            (caret(one), "x.com", true),
+            (caret(one), "", false),
+            (caret(Pos::body(7, 0)), "x.com", false),
+        ] {
+            let mut d = doc(&["One", "Two"]);
+            let mut e = Editor::new();
+            e.sel = sel;
+            assert_eq!(e.can_link(&d, text), expected, "{sel:?} {text:?}");
+            let linked = e.set_link(&mut d, link(), text).is_some();
+            assert_eq!(linked, expected, "{sel:?} {text:?}");
+        }
     }
 }

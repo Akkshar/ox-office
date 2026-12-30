@@ -27,7 +27,7 @@ impl Editor {
         a.block..b.block + 1
     }
 
-    fn sel_editable(&self, doc: &Document) -> bool {
+    pub(crate) fn sel_editable(&self, doc: &Document) -> bool {
         para(doc, self.sel.focus).is_some() && para(doc, self.sel.anchor).is_some()
     }
 
@@ -91,6 +91,9 @@ impl Editor {
 
     /// Types or pastes `text` over the selection. Newlines start new paragraphs.
     pub fn insert(&mut self, doc: &mut Document, text: &str) -> Option<Change> {
+        if Self::lacks_paragraph(doc) {
+            return self.with_paragraph(doc, |e, doc| e.insert(doc, text));
+        }
         let text = clean(&text.replace("\r\n", "\n").replace('\r', "\n"));
         if text.is_empty() || !self.sel_editable(doc) {
             return None;
@@ -142,6 +145,9 @@ impl Editor {
 
     /// Enter: splits the paragraph at the caret.
     pub fn split(&mut self, doc: &mut Document) -> Option<Change> {
+        if Self::lacks_paragraph(doc) {
+            return self.with_paragraph(doc, |e, doc| e.split(doc));
+        }
         if !self.sel_editable(doc) {
             return None;
         }
@@ -302,6 +308,9 @@ impl Editor {
         doc: &mut Document,
         f: impl Fn(&Paragraph) -> Option<ParaEdit>,
     ) -> Option<Change> {
+        if Self::lacks_paragraph(doc) {
+            return self.with_paragraph(doc, |e, doc| e.format_each_paragraph(doc, f));
+        }
         let (a, b) = self.sel.ordered();
         let w = doc.w_prefix.clone();
         let paras = paras_between(doc, a, b);
@@ -345,6 +354,9 @@ impl Editor {
         raw: Raw,
         kind: ObjectKind,
     ) -> Option<Change> {
+        if Self::lacks_paragraph(doc) {
+            return self.with_paragraph(doc, |e, doc| e.insert_object(doc, raw, kind));
+        }
         if !self.sel_editable(doc) {
             return None;
         }
