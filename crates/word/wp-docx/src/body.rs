@@ -104,10 +104,15 @@ pub fn parse_document(xml: &[u8]) -> Result<Body> {
     }
     let prefix_end = prefix_end.ok_or(Error::Malformed("document.xml has no w:body"))?;
     // Edits write tags with a prefix. If the root declares none, take a free one and declare it.
+    // A prefix that a damaged file uses but doesn't declare isn't free: its tags would get a meaning.
     let mut declare_w = None;
     if w_prefix.is_empty() {
         let mut names = std::iter::once("w".to_owned()).chain((0..).map(|i| format!("w{i}")));
-        w_prefix = names.find(|n| !scope.contains_key(n)).unwrap();
+        let used = |n: &str| {
+            let tag = format!("{n}:");
+            xml.windows(tag.len()).any(|x| x == tag.as_bytes())
+        };
+        w_prefix = names.find(|n| !scope.contains_key(n) && !used(n)).unwrap();
         declare_w = Some((prefix_end - root_end + 1, w_ns));
     }
     Ok(Body {

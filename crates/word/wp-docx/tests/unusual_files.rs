@@ -543,6 +543,17 @@ fn indented(attribute: &str) -> bool {
     true
 }
 
+/// Without a declaration `<w:p>` isn't a paragraph, and an edit elsewhere must not make it one.
+#[test]
+fn an_undeclared_prefix_gets_no_meaning() {
+    let misspelled = W.replace("xmlns", "xmnsl");
+    for root in ["", misspelled.as_str()] {
+        let xml = format!("<w:document {root}><w:body>{AB}</w:body></w:document>");
+        assert_eq!(texts(&open(&xml, &[]).unwrap().doc.body), [""; 0]);
+        assert_eq!(texts(&edited(&xml, &[], insert("c")).doc.body), ["c"]);
+    }
+}
+
 /// `<w:body/>` says the same as `<w:body></w:body>`, and was refused.
 #[test]
 fn a_body_in_one_tag_can_be_edited() {
