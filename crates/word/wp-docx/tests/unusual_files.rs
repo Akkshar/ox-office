@@ -511,3 +511,15 @@ fn columns_of_a_table_without_widths() {
         }
     }
 }
+
+/// XML can't hold these characters, so they must not get into the text.
+#[test]
+fn a_symbol_that_is_a_control_character() {
+    for code in ["0", "2", "1F", "FFFE", "FFFF"] {
+        let xml = document(&format!(
+            r#"<w:p><w:r><w:t>a</w:t><w:sym w:font="Symbol" w:char="{code}"/></w:r></w:p>"#
+        ));
+        let saved = edited(&xml, &[], insert("x"));
+        assert_eq!(texts(&saved.doc.body), ["xa\u{2022}"], "{code}");
+    }
+}

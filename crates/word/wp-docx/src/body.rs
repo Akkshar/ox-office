@@ -358,7 +358,9 @@ fn symbol_char(code: &str) -> char {
             _ => '\u{2022}',
         };
     }
-    char::from_u32(v).unwrap_or('\u{2022}')
+    char::from_u32(v)
+        .filter(|c| !c.is_control() && !matches!(c, '\u{fffe}' | '\u{ffff}'))
+        .unwrap_or('\u{2022}')
 }
 
 fn run_from_node(r: &Node, src: &[u8], text: &mut String, out: &mut Vec<Child>, in_del: bool) {
