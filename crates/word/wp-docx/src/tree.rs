@@ -114,11 +114,11 @@ pub fn parse(src: &[u8], scope: &NsMap) -> Result<Node> {
                 return Err(Error::Malformed("elements nested too deeply"));
             }
             Event::Start(e) => {
-                let (node, inner) = open(&e, &scope, start, pos);
+                let (node, inner) = open(&e, &scope, start, pos)?;
                 stack.push((node, std::mem::replace(&mut scope, inner)));
             }
             Event::Empty(e) => {
-                let (mut node, _) = open(&e, &scope, start, pos);
+                let (mut node, _) = open(&e, &scope, start, pos)?;
                 node.end = pos;
                 match stack.last_mut() {
                     Some((parent, _)) => parent.children.push(node),
@@ -167,11 +167,15 @@ pub fn parse(src: &[u8], scope: &NsMap) -> Result<Node> {
     }
 }
 
-fn open(e: &BytesStart<'_>, scope: &NsMap, start: usize, tag_end: usize) -> (Node, NsMap) {
+fn open(e: &BytesStart<'_>, scope: &NsMap, start: usize, tag_end: usize) -> Result<(Node, NsMap)> {
     let mut inner = scope.clone();
     let mut attrs = Vec::new();
-    for a in e.attributes().flatten() {
+    for a in e.attributes() {
+        let a = a.map_err(|e| Error::Xml(e.into()))?;
         let key = a.key.into_inner();
+        if key.contains(['"', '\'', '<', '>', '/']) {
+            return Err(Error::Malformed("damaged attribute name"));
+        }
         let value = a
             .normalized_value(XmlVersion::Implicit1_0)
             .map(|v| v.into_owned())
@@ -198,7 +202,7 @@ fn open(e: &BytesStart<'_>, scope: &NsMap, start: usize, tag_end: usize) -> (Nod
         end: tag_end,
         tag_end,
     };
-    (node, inner)
+    Ok((node, inner))
 }
 
 #[cfg(test)]

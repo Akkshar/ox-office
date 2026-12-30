@@ -339,7 +339,7 @@ fn merge_el(w: &str, name: &str, existing: Option<&[u8]>, set: &[(&str, String)]
     }
     let mut s = format!("<{w}:{name}");
     for (k, v) in attrs {
-        s.push_str(&format!(" {k}=\"{v}\""));
+        s.push_str(&format!(" {k}=\"{}\"", v.replace('"', "&quot;")));
     }
     s.push_str("/>");
     s.into_bytes()

@@ -523,3 +523,26 @@ fn a_symbol_that_is_a_control_character() {
         assert_eq!(texts(&saved.doc.body), ["xa\u{2022}"], "{code}");
     }
 }
+
+fn indented(attribute: &str) -> bool {
+    let xml = document(&format!("<w:p><w:pPr><w:ind {attribute}/></w:pPr></w:p>"));
+    if open(&xml, &[]).is_err() {
+        return false;
+    }
+    edited(&xml, &[], |e, f| {
+        let indent = wp_model::ParaEdit::IndentLeft(36.0);
+        e.format_paragraphs(&mut f.doc, indent).unwrap();
+    });
+    true
+}
+
+/// Attributes are written again when their element changes.
+#[test]
+fn attributes_survive_a_change_of_their_element() {
+    for sound in ["w:x='3\"'", "w:x=\"3'\"", "w:x='&quot;&lt;'", "w:x=\"a>b\""] {
+        assert!(indented(sound), "{sound} was refused");
+    }
+    for damaged in ["w:x", "w:x=3", "w:x=\"1\" w:x=\"2\"", "\"=\"\"", "a/b=\"\""] {
+        assert!(!indented(damaged), "{damaged} was accepted");
+    }
+}
