@@ -84,10 +84,20 @@ impl Package {
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        let len = bytes.len() as u64;
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
         // Saving copies every entry, so one that can't be copied must stop the opening.
         for i in 0..archive.len() {
-            archive.by_index_raw(i)?.name()?;
+            let file = archive.by_index_raw(i)?;
+            file.name()?;
+            let end = file
+                .data_start()
+                .and_then(|s| s.checked_add(file.compressed_size()));
+            if end.is_none_or(|end| end > len) {
+                return Err(
+                    zip::result::ZipError::InvalidArchive("entry is cut off".into()).into(),
+                );
+            }
         }
         let entries = (0..archive.len())
             .filter_map(|i| {

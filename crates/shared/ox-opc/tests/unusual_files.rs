@@ -134,3 +134,13 @@ fn a_part_stored_with_a_slash_is_replaced() {
         b"<new/>"
     );
 }
+
+/// An entry that claims more bytes than the file has left.
+#[test]
+fn a_cut_off_entry_stops_the_opening() {
+    let cut = Entry {
+        packed: Some(1 << 20),
+        ..entry("a.xml", b"<a/>")
+    };
+    assert!(Package::from_bytes(zip(&[TYPES, cut])).is_err());
+}
