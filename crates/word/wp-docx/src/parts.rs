@@ -14,7 +14,7 @@ use crate::tree::{self, Node, Ns, NsMap};
 
 /// Comments of a comments part, in file order.
 pub fn parse_comments(xml: &[u8]) -> Result<Vec<wp_model::Comment>> {
-    let r = root(xml)?;
+    let r = root(xml, Ns::W, &["comments"])?;
     fn text(n: &Node, out: &mut String) {
         if n.is(Ns::W, "t") {
             out.push_str(&n.text);
@@ -49,14 +49,14 @@ pub fn parse_comments(xml: &[u8]) -> Result<Vec<wp_model::Comment>> {
 /// Blocks of a header or footer part.
 pub fn parse_story(xml: &[u8]) -> Result<Vec<wp_model::Block>> {
     let x = &xml[root_start(xml)..];
-    let r = tree::parse(x, &NsMap::new())?;
+    let r = root(x, Ns::W, &["hdr", "ftr"])?;
     Ok(crate::body::blocks_from(&r, x))
 }
 
 /// Notes of a footnotes or endnotes part by id (separators excluded).
 pub fn parse_notes(xml: &[u8]) -> Result<HashMap<i64, Vec<wp_model::Block>>> {
     let x = &xml[root_start(xml)..];
-    let r = tree::parse(x, &NsMap::new())?;
+    let r = root(x, Ns::W, &["footnotes", "endnotes"])?;
     Ok(r.children
         .iter()
         .filter(|n| n.is(Ns::W, "footnote") || n.is(Ns::W, "endnote"))
@@ -70,8 +70,13 @@ fn list_start(v: &str) -> Option<u32> {
     v.parse::<u32>().ok().map(|n| n.min(32_767))
 }
 
-fn root(xml: &[u8]) -> Result<Node> {
-    tree::parse(&xml[root_start(xml)..], &NsMap::new())
+/// Reads a part whose outermost element has to be one of `names`.
+fn root(xml: &[u8], ns: Ns, names: &[&str]) -> Result<Node> {
+    let root = tree::parse(&xml[root_start(xml)..], &NsMap::new())?;
+    if !names.iter().any(|n| root.is(ns, n)) {
+        return Err(crate::Error::Malformed("a part has the wrong root element"));
+    }
+    Ok(root)
 }
 
 /// Offset of the root element, skipping the XML declaration, comments and a BOM.
@@ -96,7 +101,7 @@ pub(crate) fn root_start(xml: &[u8]) -> usize {
 }
 
 pub fn parse_styles(xml: &[u8]) -> Result<StyleSheet> {
-    let r = root(xml)?;
+    let r = root(xml, Ns::W, &["styles"])?;
     let mut sheet = StyleSheet::default();
     if let Some(dd) = r.w("docDefaults") {
         if let Some(rpr) = dd.w("rPrDefault").and_then(|n| n.w("rPr")) {
@@ -165,7 +170,7 @@ fn num_format(v: &str) -> NumFormat {
 }
 
 pub fn parse_numbering(xml: &[u8]) -> Result<Numbering> {
-    let r = root(xml)?;
+    let r = root(xml, Ns::W, &["numbering"])?;
     let mut n = Numbering::default();
     for a in r.ws("abstractNum") {
         let Some(id) = a.attr("abstractNumId").and_then(|v| v.parse::<u32>().ok()) else {
@@ -235,7 +240,7 @@ pub fn parse_numbering(xml: &[u8]) -> Result<Numbering> {
 }
 
 pub fn parse_theme(xml: &[u8]) -> Result<ThemeFonts> {
-    let r = root(xml)?;
+    let r = root(xml, Ns::A, &["theme"])?;
     let mut t = ThemeFonts::default();
     if let Some(fs) = r.find(Ns::A, "fontScheme") {
         let face = |group: &str, script: &str| {
@@ -254,7 +259,7 @@ pub fn parse_theme(xml: &[u8]) -> Result<ThemeFonts> {
 }
 
 pub fn parse_settings(xml: &[u8]) -> Result<Settings> {
-    let r = root(xml)?;
+    let r = root(xml, Ns::W, &["settings"])?;
     let mut s = Settings::default();
     if let Some(t) = r
         .w("defaultTabStop")

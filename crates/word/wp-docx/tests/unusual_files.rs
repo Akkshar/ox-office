@@ -442,3 +442,12 @@ fn a_picture_and_a_link_added_another_day_replace_nothing() {
     assert_eq!(file.doc.hyperlinks[&first], "https://example.com/1");
     assert_eq!(file.doc.hyperlinks[&second], "https://example.com/2");
 }
+
+/// What the user added to such a part was lost.
+#[test]
+fn a_supporting_part_with_another_root_is_refused() {
+    let part = format!("<w:body {W}></w:body>");
+    for (kind, _) in KINDS {
+        assert!(open(&document(AB), &[(kind, &part)]).is_err(), "{kind}");
+    }
+}
