@@ -183,6 +183,7 @@ pub fn paragraph_from_node(n: &Node, src: &[u8]) -> Paragraph {
         &mut text,
         &mut children,
         &mut Vec::new(),
+        false,
     );
     p.text = text;
     p.children = children;
@@ -216,10 +217,11 @@ fn walk<'a>(
     text: &mut String,
     out: &mut Vec<Child>,
     fields: &mut Vec<Field>,
+    in_del: bool,
 ) {
     for c in nodes {
         if c.is(Ns::W, "r") {
-            run_from_node(c, src, text, out, fields);
+            run_from_node(c, src, text, out, fields, in_del);
         } else if c.is(Ns::W, "fldSimple") && c.tag_end != c.end {
             out.push(Child::Marker {
                 raw: raw(&src[c.start..c.tag_end]),
@@ -230,7 +232,7 @@ fn walk<'a>(
                 result: true,
                 emitted: false,
             });
-            walk(c.children.iter(), src, text, out, fields);
+            walk(c.children.iter(), src, text, out, fields, in_del);
             fields.pop();
             out.push(Child::Marker {
                 raw: raw(&end_tag(&src[c.start..c.tag_end])),
@@ -249,7 +251,8 @@ fn walk<'a>(
                 raw: raw(open),
                 kind: MarkerKind::Open,
             });
-            walk(c.children.iter(), src, text, out, fields);
+            let in_del = in_del || c.local == "del";
+            walk(c.children.iter(), src, text, out, fields, in_del);
             out.push(Child::Marker {
                 raw: raw(&end_tag(open)),
                 kind: MarkerKind::Close,
@@ -314,6 +317,7 @@ fn run_from_node(
     text: &mut String,
     out: &mut Vec<Child>,
     fields: &mut Vec<Field>,
+    in_del: bool,
 ) {
     let mut s = String::new();
     let mut object: Option<ObjectKind> = None;
@@ -395,6 +399,8 @@ fn run_from_node(
             _ => hidden = true,
         }
     }
+    // Everything inside w:del is deleted. Breaks and tabs have no element of their own for it.
+    deleted |= in_del && !s.is_empty();
     if deleted && object.is_none() && !hidden {
         object = Some(ObjectKind::Deleted {
             text: std::mem::take(&mut s),

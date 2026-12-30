@@ -344,3 +344,19 @@ fn a_line_end_in_deleted_text_is_a_space() {
     });
     assert_eq!(texts(&saved.doc.body), ["a b c"]);
 }
+
+/// Everything inside a tracked deletion is deleted, also what isn't in a `w:delText`.
+#[test]
+fn a_deletion_without_deleted_text_elements() {
+    for (run, text) in [
+        ("<w:br/>", "\u{b}"),
+        ("<w:tab/>", "\t"),
+        ("<w:t>a</w:t><w:br/><w:t>b</w:t>", "a\u{b}b"),
+    ] {
+        let xml = document(&format!(
+            r#"<w:p><w:del w:id="1" w:author="A"><w:r>{run}</w:r></w:del><w:r><w:t>z</w:t></w:r></w:p>"#
+        ));
+        let file = open(&xml, &[]).unwrap();
+        assert_eq!(texts(&file.doc.body), [format!("[{text}]z")]);
+    }
+}
