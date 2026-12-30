@@ -286,35 +286,10 @@ pub(crate) fn end_tag_for(start: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Removes the first `<w:name …>…</w:name>` (or `<w:name …/>`) element from a fragment.
+/// Removes the child `name` from a `w:pPr`. It may hold another element of the same name.
 fn strip_element(raw: &[u8], w: &str, name: &str) -> Raw {
-    let open = format!("<{w}:{name}");
-    let close = format!("</{w}:{name}>");
-    let find = |hay: &[u8], needle: &[u8], from: usize| {
-        hay.get(from..)?
-            .windows(needle.len())
-            .position(|win| win == needle)
-            .map(|i| i + from)
-    };
-    let mut from = 0;
-    while let Some(start) = find(raw, open.as_bytes(), from) {
-        // Make sure we matched the whole name (`<w:sectPr` not `<w:sectPrChange`).
-        let next = raw.get(start + open.len()).copied().unwrap_or(b'>');
-        if !(next.is_ascii_whitespace() || next == b'>' || next == b'/') {
-            from = start + 1;
-            continue;
-        }
-        let tag_end = find(raw, b">", start).unwrap_or(raw.len() - 1);
-        let end = if raw[tag_end - 1] == b'/' {
-            tag_end + 1
-        } else {
-            find(raw, close.as_bytes(), tag_end).map_or(raw.len(), |i| i + close.len())
-        };
-        let mut out = raw[..start].to_vec();
-        out.extend_from_slice(&raw[end..]);
-        return Arc::from(out);
-    }
-    Arc::from(raw)
+    crate::format::patch_child(Some(raw), w, "pPr", &[], name, None)
+        .unwrap_or_else(|| Arc::from(format!("<{w}:pPr/>").into_bytes()))
 }
 
 #[cfg(test)]

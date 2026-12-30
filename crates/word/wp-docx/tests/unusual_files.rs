@@ -451,3 +451,16 @@ fn a_supporting_part_with_another_root_is_refused() {
         assert!(open(&document(AB), &[(kind, &part)]).is_err(), "{kind}");
     }
 }
+
+/// Word keeps the old layout inside the new one if the change was tracked, so there are two
+/// `</w:sectPr>`.
+#[test]
+fn enter_where_a_section_with_a_tracked_change_ends() {
+    let xml = document(&format!(
+        r#"<w:p><w:pPr><w:sectPr><w:pgMar w:top="1"/><w:sectPrChange w:id="1" w:author="A"><w:sectPr><w:pgMar w:top="2"/></w:sectPr></w:sectPrChange></w:sectPr></w:pPr><w:r><w:t>one</w:t></w:r></w:p>{AB}"#
+    ));
+    let saved = edited(&xml, &[], |e, f| {
+        e.split(&mut f.doc).unwrap();
+    });
+    assert_eq!(texts(&saved.doc.body), ["", "one", "ab"]);
+}
