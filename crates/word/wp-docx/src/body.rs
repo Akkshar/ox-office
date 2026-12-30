@@ -182,7 +182,6 @@ pub fn paragraph_from_node(n: &Node, src: &[u8]) -> Paragraph {
         src,
         &mut text,
         &mut children,
-        &mut Vec::new(),
         false,
     );
     p.text = text;
@@ -191,24 +190,64 @@ pub fn paragraph_from_node(n: &Node, src: &[u8]) -> Paragraph {
     p
 }
 
-/// A field being read: its instruction so far, and whether its result has started.
-struct Field {
-    instr: String,
-    result: bool,
-    /// The result run has been turned into a [`ObjectKind::PageField`].
-    emitted: bool,
+/// `Some(total)` for PAGE / NUMPAGES fields.
+fn page_kind(instr: &str) -> Option<bool> {
+    let word = instr.split_whitespace().next()?.to_ascii_uppercase();
+    match word.as_str() {
+        "PAGE" => Some(false),
+        "NUMPAGES" | "SECTIONPAGES" => Some(true),
+        _ => None,
+    }
 }
 
-impl Field {
-    /// `Some(total)` for PAGE / NUMPAGES fields.
-    fn page_kind(&self) -> Option<bool> {
-        let word = self.instr.split_whitespace().next()?.to_ascii_uppercase();
-        match word.as_str() {
-            "PAGE" => Some(false),
-            "NUMPAGES" | "SECTIONPAGES" => Some(true),
-            _ => None,
+/// The PAGE / NUMPAGES field at the start of `nodes`, and how many of them it takes up. It is one
+/// object, so nothing can be typed into it, and nothing is left of it when it is deleted. `None`
+/// if it holds more than runs with its code and result: then the result is ordinary text.
+fn page_field(nodes: &[&Node]) -> Option<(usize, ObjectKind)> {
+    let simple = nodes[0].is(Ns::W, "fldSimple");
+    let mut instr = nodes[0].attr("instr").unwrap_or("").to_owned();
+    let (mut begun, mut result) = (simple, simple);
+    let mut shown: Option<(String, _)> = None;
+    let inner: Vec<&Node> = if simple {
+        nodes[0].children.iter().collect()
+    } else {
+        Vec::new()
+    };
+    let mut used = None;
+    for (n, r) in (if simple { &inner[..] } else { nodes }).iter().enumerate() {
+        if used.is_some() {
+            break;
+        }
+        if !r.is(Ns::W, "r") || n > 0 && !begun {
+            return None;
+        }
+        for c in &r.children {
+            match (c.ns, c.local.as_str(), c.attr("fldCharType")) {
+                _ if used.is_some() => return None,
+                (Ns::W, "rPr" | "lastRenderedPageBreak", _) => {}
+                (Ns::W, "fldChar", Some("begin")) if !begun => begun = true,
+                (Ns::W, "fldChar", Some("separate")) if begun && !result => result = true,
+                (Ns::W, "fldChar", Some("end")) if begun && !simple => used = Some(n + 1),
+                (Ns::W, "instrText", _) if begun && !result => instr.push_str(&c.text),
+                (Ns::W, "t", _) if result => {
+                    let props = || Arc::new(r.w("rPr").map(parse_rpr).unwrap_or_default());
+                    shown.get_or_insert_with(|| (String::new(), props())).0 +=
+                        &c.text.replace(['\n', '\r'], " ");
+                }
+                _ => return None,
+            }
         }
     }
+    let used = if simple { 1 } else { used? };
+    let total = page_kind(&instr)?;
+    let kind = shown.map_or(ObjectKind::Hidden, |(cached, props)| {
+        ObjectKind::PageField {
+            total,
+            cached,
+            props,
+        }
+    });
+    Some((used, kind))
 }
 
 fn walk<'a>(
@@ -216,24 +255,35 @@ fn walk<'a>(
     src: &[u8],
     text: &mut String,
     out: &mut Vec<Child>,
-    fields: &mut Vec<Field>,
     in_del: bool,
 ) {
-    for c in nodes {
-        if c.is(Ns::W, "r") {
-            run_from_node(c, src, text, out, fields, in_del);
+    let nodes: Vec<&Node> = nodes.collect();
+    let mut skip = 0;
+    for (n, c) in nodes.iter().enumerate() {
+        if skip > 0 {
+            skip -= 1;
+        } else if !in_del && let Some((used, kind)) = page_field(&nodes[n..]) {
+            skip = used - 1;
+            if !matches!(kind, ObjectKind::Hidden) {
+                text.push(OBJECT);
+            }
+            let all: Vec<u8> = nodes[n..n + used]
+                .iter()
+                .flat_map(|r| r.raw(src))
+                .copied()
+                .collect();
+            out.push(Child::Object {
+                raw: raw(&all),
+                kind,
+            });
+        } else if c.is(Ns::W, "r") {
+            run_from_node(c, src, text, out, in_del);
         } else if c.is(Ns::W, "fldSimple") && c.tag_end != c.end {
             out.push(Child::Marker {
                 raw: raw(&src[c.start..c.tag_end]),
                 kind: MarkerKind::Open,
             });
-            fields.push(Field {
-                instr: c.attr("instr").unwrap_or("").to_owned(),
-                result: true,
-                emitted: false,
-            });
-            walk(c.children.iter(), src, text, out, fields, in_del);
-            fields.pop();
+            walk(c.children.iter(), src, text, out, in_del);
             out.push(Child::Marker {
                 raw: raw(&end_tag(&src[c.start..c.tag_end])),
                 kind: MarkerKind::Close,
@@ -252,7 +302,7 @@ fn walk<'a>(
                 kind: MarkerKind::Open,
             });
             let in_del = in_del || c.local == "del";
-            walk(c.children.iter(), src, text, out, fields, in_del);
+            walk(c.children.iter(), src, text, out, in_del);
             out.push(Child::Marker {
                 raw: raw(&end_tag(open)),
                 kind: MarkerKind::Close,
@@ -311,14 +361,7 @@ fn symbol_char(code: &str) -> char {
     char::from_u32(v).unwrap_or('\u{2022}')
 }
 
-fn run_from_node(
-    r: &Node,
-    src: &[u8],
-    text: &mut String,
-    out: &mut Vec<Child>,
-    fields: &mut Vec<Field>,
-    in_del: bool,
-) {
+fn run_from_node(r: &Node, src: &[u8], text: &mut String, out: &mut Vec<Child>, in_del: bool) {
     let mut s = String::new();
     let mut object: Option<ObjectKind> = None;
     let mut hidden = false;
@@ -327,31 +370,6 @@ fn run_from_node(
     for c in &r.children {
         match (c.ns, c.local.as_str()) {
             (Ns::W, "rPr" | "lastRenderedPageBreak") => {}
-            (Ns::W, "fldChar") => {
-                hidden = true;
-                match c.attr("fldCharType") {
-                    Some("begin") => fields.push(Field {
-                        instr: String::new(),
-                        result: false,
-                        emitted: false,
-                    }),
-                    Some("separate") => {
-                        if let Some(f) = fields.last_mut() {
-                            f.result = true;
-                        }
-                    }
-                    Some("end") => {
-                        fields.pop();
-                    }
-                    _ => {}
-                }
-            }
-            (Ns::W, "instrText") => {
-                hidden = true;
-                if let Some(f) = fields.last_mut() {
-                    f.instr.push_str(&c.text);
-                }
-            }
             (Ns::W, local @ ("footnoteReference" | "endnoteReference")) => {
                 let custom = c
                     .attr("customMarkFollows")
@@ -406,24 +424,6 @@ fn run_from_node(
             text: std::mem::take(&mut s),
             props: props(),
             rpr_raw: r.w("rPr").map(|n| raw(n.raw(src))),
-        });
-    }
-    // The result of a PAGE / NUMPAGES field: the first result run stands for the number.
-    if object.is_none()
-        && !hidden
-        && let Some(f) = fields.last_mut()
-        && f.result
-        && let Some(total) = f.page_kind()
-    {
-        object = Some(if f.emitted {
-            ObjectKind::Hidden
-        } else {
-            f.emitted = true;
-            ObjectKind::PageField {
-                total,
-                cached: s.clone(),
-                props: props(),
-            }
         });
     }
     if let Some(kind) = object.or(hidden.then_some(ObjectKind::Hidden)) {

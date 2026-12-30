@@ -464,3 +464,23 @@ fn enter_where_a_section_with_a_tracked_change_ends() {
     });
     assert_eq!(texts(&saved.doc.body), ["", "one", "ab"]);
 }
+
+/// A PAGE field is one object. Text typed in front of it ended up inside, where Word replaces it,
+/// and its number came back after it was deleted.
+#[test]
+fn a_page_number_field_is_one_object() {
+    let run = |inner: &str| format!("<w:r>{inner}</w:r>");
+    let mark = |kind| run(&format!(r#"<w:fldChar w:fldCharType="{kind}"/>"#));
+    let (begin, separate, end) = (mark("begin"), mark("separate"), mark("end"));
+    let code = run("<w:instrText> PAGE </w:instrText>");
+    let digit = run("<w:t>1</w:t>");
+    for (result, shown) in [(digit.clone(), "#1"), (digit.repeat(2), "#11")] {
+        let xml = document(&format!("<w:p>{begin}{code}{separate}{result}{end}</w:p>"));
+        let saved = edited(&xml, &[], insert("x"));
+        assert_eq!(texts(&saved.doc.body), [format!("x{shown}")]);
+        let saved = edited(&xml, &[], |e, f| {
+            e.delete(&mut f.doc, true).unwrap();
+        });
+        assert_eq!(texts(&saved.doc.body), [""]);
+    }
+}
