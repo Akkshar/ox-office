@@ -272,3 +272,39 @@ fn new_ids_when_the_largest_is_taken() {
     let lists = &file.doc.numbering;
     assert_eq!((lists.abstracts.len(), lists.instances.len()), (2, 2));
 }
+
+/// The kinds of supporting parts and their root elements.
+const KINDS: [(&str, &str); 8] = [
+    ("styles", "styles"),
+    ("numbering", "numbering"),
+    ("settings", "settings"),
+    ("header", "hdr"),
+    ("footer", "ftr"),
+    ("footnotes", "footnotes"),
+    ("endnotes", "endnotes"),
+    ("comments", "comments"),
+];
+
+/// A document used to open without its styles, notes or comments if their part was damaged.
+#[test]
+fn damaged_supporting_parts_are_refused() {
+    let theme = W.replace("wordprocessingml", "drawingml");
+    let all = KINDS.iter().map(|(kind, root)| (*kind, *root, W));
+    for (kind, root, ns) in all.chain([("theme", "theme", theme.as_str())]) {
+        let sound = format!("<w:{root} {ns}></w:{root}>");
+        for start in ["", "<?xml version=\"1.0\"?>\r\n", "\u{feff}"] {
+            let part = format!("{start}{sound}");
+            assert!(open(&document(AB), &[(kind, &part)]).is_ok(), "{part}");
+        }
+        for damaged in ["", &sound[..sound.len() - 4], "<w:a></w:b>"] {
+            assert!(
+                open(&document(AB), &[(kind, damaged)]).is_err(),
+                "{kind}: {damaged:?}"
+            );
+        }
+    }
+    // A part that isn't there at all is no damage.
+    let missing = relationship("rId1", "styles", "none.xml");
+    let rels = format!("<Relationships {RELS}>{missing}</Relationships>");
+    assert!(open_with(&document(AB), &rels, &[]).is_ok());
+}
