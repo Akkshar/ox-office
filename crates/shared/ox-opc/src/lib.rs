@@ -188,7 +188,10 @@ impl Package {
         }
         for (part, data) in replacements {
             let name = part.trim_start_matches('/');
-            if !written.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            if !written
+                .iter()
+                .any(|n| n.trim_start_matches('/').eq_ignore_ascii_case(name))
+            {
                 w.start_file(name, deflated)?;
                 w.write_all(data)?;
             }

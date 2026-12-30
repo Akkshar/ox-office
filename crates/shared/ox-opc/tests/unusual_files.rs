@@ -115,3 +115,22 @@ fn a_damaged_entry_stops_the_opening() {
     };
     assert!(Package::from_bytes(zip(&[TYPES, damaged])).is_err());
 }
+
+/// Some programs store part names with a slash in front. Saving wrote such a part twice.
+#[test]
+fn a_part_stored_with_a_slash_is_replaced() {
+    let mut p = Package::from_bytes(zip(&[TYPES, entry("/d.xml", b"<old/>")])).unwrap();
+    let bytes = p.to_bytes(&[("/d.xml", b"<new/>")]).unwrap();
+    let names = bytes
+        .windows(10)
+        .filter(|w| w.starts_with(b"PK\x01\x02"))
+        .count();
+    assert_eq!(names, 2, "the part is there twice");
+    assert_eq!(
+        Package::from_bytes(bytes)
+            .unwrap()
+            .read_part("/d.xml")
+            .unwrap(),
+        b"<new/>"
+    );
+}
