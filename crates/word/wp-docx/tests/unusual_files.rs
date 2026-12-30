@@ -409,7 +409,17 @@ fn a_comment_is_added_to_a_file_with_empty_relationships() {
         add_comment(&mut e, &mut file);
         assert_eq!(reopened(&mut file).doc.comments.len(), 1, "{rels}");
     }
-    for damaged in ["", "<Relationships>", "<!-- nothing -->"] {
+    // Without the right root there is no place for the new entry, and the comment was lost.
+    let sound = format!("<Relationships {RELS}/>");
+    let (before, after) = (format!("<b/>{sound}"), format!("{sound}<b/>"));
+    for damaged in [
+        "",
+        "<Relationships>",
+        "<!-- nothing -->",
+        "<b/>",
+        before.as_str(),
+        after.as_str(),
+    ] {
         assert!(
             open_with(&document(AB), damaged, &[]).is_err(),
             "{damaged:?}"

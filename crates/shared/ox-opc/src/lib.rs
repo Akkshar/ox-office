@@ -30,6 +30,8 @@ pub enum Error {
         part: String,
         source: quick_xml::Error,
     },
+    #[error("{0} has the wrong root element")]
+    WrongRoot(String),
     #[error("missing part {0}")]
     MissingPart(String),
     #[error("part {0} is too large")]
@@ -233,7 +235,7 @@ impl Package {
         let xml = self.read_part(&rels_part)?;
         let base = source_dir(source);
         let mut rels = Vec::new();
-        for_each_element(&xml, &rels_part, |name, attrs| {
+        for_each_element(&xml, &rels_part, "Relationships", |name, attrs| {
             if name == "Relationship" {
                 let id = attr(attrs, "Id").unwrap_or_default();
                 let rel_type = attr(attrs, "Type").unwrap_or_default();
@@ -268,7 +270,7 @@ impl Package {
         const PART: &str = "/[Content_Types].xml";
         let xml = self.read_part(PART)?;
         let mut ct = ContentTypes::default();
-        for_each_element(&xml, PART, |name, attrs| match name {
+        for_each_element(&xml, PART, "Types", |name, attrs| match name {
             "Default" => {
                 if let (Some(ext), Some(ty)) =
                     (attr(attrs, "Extension"), attr(attrs, "ContentType"))
@@ -326,9 +328,11 @@ fn resolve(base: &str, target: &str) -> String {
 }
 
 /// Calls `f(local_name, attributes)` for every start/empty element. Fine for small parts.
+/// The part has to be one element called `root`: that is where a save adds entries.
 fn for_each_element(
     xml: &[u8],
     part: &str,
+    root: &str,
     mut f: impl FnMut(&str, &[Attribute<'_>]),
 ) -> Result<()> {
     let mut reader = quick_xml::Reader::from_reader(xml);
@@ -340,6 +344,12 @@ fn for_each_element(
     let (mut open, mut any) = (0usize, false);
     loop {
         let event = reader.read_event().map_err(err)?;
+        if let Event::Start(e) | Event::Empty(e) = &event
+            && open == 0
+            && (any || e.local_name().into_inner() != root)
+        {
+            return Err(Error::WrongRoot(part.to_owned()));
+        }
         match &event {
             Event::Start(_) => open += 1,
             Event::End(_) => open = open.saturating_sub(1),
