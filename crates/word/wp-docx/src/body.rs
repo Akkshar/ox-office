@@ -368,7 +368,8 @@ fn run_from_node(
                     props: props(),
                 });
             }
-            (Ns::W, "t") => s.push_str(&c.text),
+            // A line end in the XML is a space. Kept as it is, an edit would make it a line break.
+            (Ns::W, "t") => s.push_str(&c.text.replace("\r\n", " ").replace(['\n', '\r'], " ")),
             (Ns::W, "delText") => {
                 deleted = true;
                 s.push_str(&c.text);

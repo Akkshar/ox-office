@@ -171,3 +171,13 @@ fn a_document_with_the_default_namespace_can_be_edited() {
     let saved = edited(&xml, &[], insert("x"));
     assert_eq!(texts(&saved.doc.body), ["xab"]);
 }
+
+/// Word shows a line end in the XML as a space. It became a line break with the first edit.
+#[test]
+fn a_line_end_in_a_run_is_a_space() {
+    for end in ["\n", "\r\n", "\r"] {
+        let xml = document(&format!("<w:p><w:r><w:t>one{end}two</w:t></w:r></w:p>"));
+        let saved = edited(&xml, &[], insert("x"));
+        assert_eq!(texts(&saved.doc.body), ["xone two"]);
+    }
+}
