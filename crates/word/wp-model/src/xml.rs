@@ -102,7 +102,7 @@ fn write_paragraph(p: &Paragraph, w: &str, out: &mut Vec<u8>) {
                     if let Some(rpr) = rpr_raw {
                         out.extend_from_slice(rpr);
                     }
-                    write_run_text(&p.text[at..at + len], w, out);
+                    write_run_text(&p.text[at..at + len], w, "t", out);
                     out.extend_from_slice(format!("</{w}:r>").as_bytes());
                 }
             }
@@ -113,14 +113,14 @@ fn write_paragraph(p: &Paragraph, w: &str, out: &mut Vec<u8>) {
     out.extend(end_tag_for(open));
 }
 
-/// Writes run content: text in `w:t`, control characters as their elements.
-fn write_run_text(text: &str, w: &str, out: &mut Vec<u8>) {
+/// Writes run content: text in `w:t` or `w:delText`, control characters as their elements.
+pub(crate) fn write_run_text(text: &str, w: &str, element: &str, out: &mut Vec<u8>) {
     let mut start = 0;
     let flush = |s: &str, out: &mut Vec<u8>| {
         if !s.is_empty() {
-            out.extend_from_slice(format!("<{w}:t xml:space=\"preserve\">").as_bytes());
+            out.extend_from_slice(format!("<{w}:{element} xml:space=\"preserve\">").as_bytes());
             escape_text(s, out);
-            out.extend_from_slice(format!("</{w}:t>").as_bytes());
+            out.extend_from_slice(format!("</{w}:{element}>").as_bytes());
         }
     };
     for (i, ch) in text.char_indices() {

@@ -308,3 +308,39 @@ fn damaged_supporting_parts_are_refused() {
     let rels = format!("<Relationships {RELS}>{missing}</Relationships>");
     assert!(open_with(&document(AB), &rels, &[]).is_ok());
 }
+
+fn track(e: &mut Editor) {
+    e.tracking = Some(wp_edit::Tracking {
+        author: "A".into(),
+        date: "2026-12-26T00:00:00Z".into(),
+    });
+}
+
+/// Breaks were written into `w:delText` as control characters, which XML doesn't allow.
+#[test]
+fn deleted_breaks_are_saved_as_elements() {
+    let breaks = r#"<w:br/><w:tab/><w:br w:type="page"/><w:br w:type="column"/>"#;
+    let xml = document(&format!(
+        "<w:p><w:r><w:t>a</w:t>{breaks}<w:t>b</w:t></w:r></w:p>"
+    ));
+    let mut saved = edited(&xml, &[], |e, f| {
+        track(e);
+        e.select_all(&f.doc);
+        e.delete(&mut f.doc, true).unwrap();
+    });
+    let before = texts(&open(&xml, &[]).unwrap().doc.body);
+    Editor::new().resolve_all(&mut saved.doc, false).unwrap();
+    assert_eq!(texts(&reopened(&mut saved).doc.body), before);
+}
+
+/// As in text that isn't deleted, a line end in the XML is a space.
+#[test]
+fn a_line_end_in_deleted_text_is_a_space() {
+    let xml = document(
+        "<w:p><w:del w:id=\"1\" w:author=\"A\"><w:r><w:delText>a\r\nb\nc</w:delText></w:r></w:del></w:p>",
+    );
+    let saved = edited(&xml, &[], |e, f| {
+        e.resolve_all(&mut f.doc, false).unwrap();
+    });
+    assert_eq!(texts(&saved.doc.body), ["a b c"]);
+}

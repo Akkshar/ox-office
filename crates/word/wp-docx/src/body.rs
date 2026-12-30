@@ -372,7 +372,7 @@ fn run_from_node(
             (Ns::W, "t") => s.push_str(&c.text.replace("\r\n", " ").replace(['\n', '\r'], " ")),
             (Ns::W, "delText") => {
                 deleted = true;
-                s.push_str(&c.text);
+                s.push_str(&c.text.replace("\r\n", " ").replace(['\n', '\r'], " "));
             }
             (Ns::W, "tab" | "ptab") => s.push('\t'),
             (Ns::W, "br") => s.push(match c.attr("type") {
