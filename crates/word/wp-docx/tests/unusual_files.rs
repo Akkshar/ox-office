@@ -251,3 +251,24 @@ fn counts_of_four_billion_are_limited() {
     assert_eq!(t.rows[0].cells[0].span, 1024);
     assert_eq!(file.doc.numbering.abstracts[&0][0].start, 32_767);
 }
+
+/// The next free id was one more than the largest.
+#[test]
+fn new_ids_when_the_largest_is_taken() {
+    let comments = format!(
+        r#"<w:comments {W}><w:comment w:id="{}"><w:p/></w:comment></w:comments>"#,
+        i64::MAX
+    );
+    let saved = edited(&document(AB), &[("comments", &comments)], add_comment);
+    let ids: Vec<_> = saved.doc.comments.iter().map(|c| c.id).collect();
+    assert!(ids.len() == 2 && ids[0] != ids[1], "{ids:?}");
+
+    let max = u32::MAX;
+    let numbering = format!(
+        r#"<w:numbering {W}><w:abstractNum w:abstractNumId="{max}"/><w:num w:numId="{max}"><w:abstractNumId w:val="{max}"/></w:num></w:numbering>"#
+    );
+    let mut file = open(&document(AB), &[("numbering", &numbering)]).unwrap();
+    file.ensure_list(true);
+    let lists = &file.doc.numbering;
+    assert_eq!((lists.abstracts.len(), lists.instances.len()), (2, 2));
+}

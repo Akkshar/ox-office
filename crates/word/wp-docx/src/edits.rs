@@ -169,8 +169,8 @@ impl DocxFile {
             return NumRef { num_id, level: 0 };
         }
         let n = &self.doc.numbering;
-        let abstract_id = n.abstracts.keys().max().map_or(0, |m| m + 1).max(9000);
-        let num_id = n.instances.keys().max().map_or(1, |m| m + 1).max(9000);
+        let abstract_id = (9000..).find(|i| !n.abstracts.contains_key(i)).unwrap_or(0);
+        let num_id = (9000..).find(|i| !n.instances.contains_key(i)).unwrap_or(0);
         let abs = list_xml(abstract_id, bullet);
         let num = format!(
             "<w:num w:numId=\"{num_id}\"><w:abstractNumId w:val=\"{abstract_id}\"/></w:num>"

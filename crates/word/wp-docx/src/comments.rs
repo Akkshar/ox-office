@@ -117,7 +117,7 @@ impl DocxFile {
             .doc
             .comments
             .iter()
-            .map(|c| c.id + 1)
+            .filter_map(|c| c.id.checked_add(1))
             .max()
             .unwrap_or(0)
             .max(0);
