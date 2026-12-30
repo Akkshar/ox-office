@@ -27,7 +27,7 @@ impl Editor {
         a.block..b.block + 1
     }
 
-    fn sel_editable(&self, doc: &Document) -> bool {
+    pub(crate) fn sel_editable(&self, doc: &Document) -> bool {
         para(doc, self.sel.focus).is_some() && para(doc, self.sel.anchor).is_some()
     }
 

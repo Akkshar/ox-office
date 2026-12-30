@@ -1522,6 +1522,11 @@ impl App {
 
     /// Links the selection to `url`, or removes the link when `url` is empty.
     fn set_hyperlink(&mut self, url: &str) {
+        let display = url.trim_start_matches("mailto:").to_owned();
+        if !url.is_empty() && !self.editor.can_link(&self.file.doc, &display) {
+            self.flash("Select text within one paragraph to link it");
+            return;
+        }
         let tag = if url.is_empty() {
             None
         } else {
@@ -1543,14 +1548,9 @@ impl App {
                 }
             })
         };
-        let display = url.trim_start_matches("mailto:").to_owned();
         let c = self.editor.set_link(&mut self.file.doc, tag, &display);
         if c.is_none() {
-            self.flash(if url.is_empty() {
-                "No link here"
-            } else {
-                "Select text within one paragraph to link it"
-            });
+            self.flash("No link here");
         }
         self.apply(c);
     }
@@ -1604,6 +1604,10 @@ impl App {
     fn add_comment(&mut self, text: &str) {
         let text = text.trim();
         if text.is_empty() {
+            return;
+        }
+        if !self.editor.can_comment(&self.file.doc) {
+            self.flash("Put the cursor in the text to comment on it");
             return;
         }
         let (name, initials) = comments_ui::author();
