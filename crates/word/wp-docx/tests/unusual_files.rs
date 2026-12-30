@@ -162,3 +162,12 @@ fn end_tags_keep_the_prefix_of_their_start_tag() {
         assert_eq!(texts(&saved.doc.body)[0], "xab");
     }
 }
+
+/// Edits write tags with a prefix, so a document without one needs a declaration.
+#[test]
+fn a_document_with_the_default_namespace_can_be_edited() {
+    let ns = W.replace("xmlns:w", "xmlns");
+    let xml = format!("<document {ns}><body><p><r><t>ab</t></r></p></body></document>");
+    let saved = edited(&xml, &[], insert("x"));
+    assert_eq!(texts(&saved.doc.body), ["xab"]);
+}

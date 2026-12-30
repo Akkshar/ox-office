@@ -19,13 +19,16 @@ pub struct Body {
     pub prefix: Vec<u8>,
     pub suffix: Vec<u8>,
     pub w_prefix: String,
+    pub declare_w: Option<(usize, String)>,
     pub final_section: SectionProps,
 }
 
 pub fn parse_document(xml: &[u8]) -> Result<Body> {
     let mut reader = Reader::from_reader(xml);
     let mut scope = NsMap::new();
-    let mut w_prefix = "w".to_owned();
+    let mut w_prefix = String::new();
+    let mut w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main".to_owned();
+    let mut root_end = 0;
     let mut depth = 0usize;
     let mut prefix_end = None;
     let mut blocks = Vec::new();
@@ -49,9 +52,13 @@ pub fn parse_document(xml: &[u8]) -> Result<Body> {
                         }
                         scope.insert(p.to_owned(), ns);
                     } else if key == "xmlns" {
+                        if ns_of(&value) == Ns::W {
+                            w_ns = value.clone();
+                        }
                         scope.insert(String::new(), ns_of(&value));
                     }
                 }
+                root_end = pos;
                 depth = 1;
             }
             Event::Start(e) if depth == 1 => {
@@ -88,11 +95,19 @@ pub fn parse_document(xml: &[u8]) -> Result<Body> {
         }
     }
     let prefix_end = prefix_end.ok_or(Error::Malformed("document.xml has no w:body"))?;
+    // Edits write tags with a prefix. If the root declares none, take a free one and declare it.
+    let mut declare_w = None;
+    if w_prefix.is_empty() {
+        let mut names = std::iter::once("w".to_owned()).chain((0..).map(|i| format!("w{i}")));
+        w_prefix = names.find(|n| !scope.contains_key(n)).unwrap();
+        declare_w = Some((prefix_end - root_end + 1, w_ns));
+    }
     Ok(Body {
         blocks,
         prefix: xml[..prefix_end].to_vec(),
         suffix: xml[suffix_start..].to_vec(),
         w_prefix,
+        declare_w,
         final_section,
     })
 }

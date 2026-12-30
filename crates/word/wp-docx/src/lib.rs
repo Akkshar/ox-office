@@ -71,6 +71,7 @@ pub fn from_package(mut package: Package) -> Result<DocxFile> {
         xml_prefix: body.prefix,
         xml_suffix: body.suffix,
         w_prefix: body.w_prefix,
+        declare_w: body.declare_w,
         ..Default::default()
     };
     // If the part started with a BOM, keep it in the prefix so the bytes round-trip.
