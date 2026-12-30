@@ -71,6 +71,7 @@ pub fn from_package(mut package: Package) -> Result<DocxFile> {
         xml_prefix: body.prefix,
         xml_suffix: body.suffix,
         w_prefix: body.w_prefix,
+        declare_w: body.declare_w,
         ..Default::default()
     };
     // If the part started with a BOM, keep it in the prefix so the bytes round-trip.
@@ -89,39 +90,32 @@ pub fn from_package(mut package: Package) -> Result<DocxFile> {
             continue;
         }
         let ty = rel.rel_type.clone();
-        // Supporting parts are optional; a broken one shouldn't stop the document opening.
-        let Ok(bytes) = (if ty.ends_with(REL_IMAGE) {
-            Ok(Vec::new())
+        // Supporting parts are optional, but a damaged one stops the opening.
+        let bytes = if ty.ends_with(REL_IMAGE) {
+            Vec::new()
         } else {
-            package.read_part(&rel.target)
-        }) else {
-            continue;
+            match package.read_part(&rel.target) {
+                Ok(bytes) => bytes,
+                Err(ox_opc::Error::MissingPart(_)) => continue,
+                Err(e) => return Err(e.into()),
+            }
         };
         if ty.ends_with(REL_STYLES) {
             edits.styles_part = Some(rel.target.clone());
-            if let Ok(s) = parts::parse_styles(&bytes) {
-                doc.styles = s;
-            }
+            doc.styles = parts::parse_styles(&bytes)?;
         } else if ty.ends_with(REL_NUMBERING) {
             edits.numbering_part = Some(rel.target.clone());
-            if let Ok(n) = parts::parse_numbering(&bytes) {
-                doc.numbering = n;
-            }
+            doc.numbering = parts::parse_numbering(&bytes)?;
         } else if ty.ends_with(REL_THEME) {
-            if let Ok(t) = parts::parse_theme(&bytes) {
-                doc.theme = t;
-            }
+            doc.theme = parts::parse_theme(&bytes)?;
         } else if ty.ends_with(REL_SETTINGS) {
             edits.settings_part = Some(rel.target.clone());
-            if let Ok(s) = parts::parse_settings(&bytes) {
-                doc.settings = s;
-            }
+            doc.settings = parts::parse_settings(&bytes)?;
         } else if ty.ends_with(REL_IMAGE) {
             doc.image_parts.insert(rel.id.clone(), rel.target.clone());
         } else if ty.ends_with(REL_HEADER) || ty.ends_with(REL_FOOTER) {
-            if let Ok(blocks) = parts::parse_story(&bytes) {
-                doc.headers_footers.insert(rel.id.clone(), blocks);
-            }
+            doc.headers_footers
+                .insert(rel.id.clone(), parts::parse_story(&bytes)?);
         } else if ty.ends_with("/commentsExtended")
             || ty.ends_with("/commentsIds")
             || ty.ends_with("/commentsExtensible")
@@ -129,17 +123,11 @@ pub fn from_package(mut package: Package) -> Result<DocxFile> {
             edits.comment_side_parts.push(rel.target.clone());
         } else if ty.ends_with(REL_COMMENTS) {
             edits.comments_part = Some(rel.target.clone());
-            if let Ok(c) = parts::parse_comments(&bytes) {
-                doc.comments = c;
-            }
+            doc.comments = parts::parse_comments(&bytes)?;
         } else if ty.ends_with(REL_FOOTNOTES) {
-            if let Ok(n) = parts::parse_notes(&bytes) {
-                doc.footnotes = n;
-            }
-        } else if ty.ends_with(REL_ENDNOTES)
-            && let Ok(n) = parts::parse_notes(&bytes)
-        {
-            doc.endnotes = n;
+            doc.footnotes = parts::parse_notes(&bytes)?;
+        } else if ty.ends_with(REL_ENDNOTES) {
+            doc.endnotes = parts::parse_notes(&bytes)?;
         }
     }
     Ok(DocxFile {

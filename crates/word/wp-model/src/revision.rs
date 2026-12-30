@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use crate::format::{PPR_ORDER, RPR_ORDER, child_raw, patch_child};
 use crate::link::{escape_attr, tag_attrs};
-use crate::{Child, MarkerKind, OBJECT, ObjectKind, Paragraph, Raw, escape_text};
+use crate::xml::write_run_text;
+use crate::{Child, MarkerKind, OBJECT, ObjectKind, Paragraph, Raw};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RevKind {
@@ -260,7 +261,8 @@ impl Paragraph {
                     stack.pop();
                 }
                 Child::Run { .. } => {
-                    let inside = stack.last() == Some(&Some(RevKind::Inserted));
+                    let inside = stack.last() == Some(&Some(RevKind::Inserted))
+                        && !stack.contains(&Some(RevKind::Deleted));
                     if pos < at && at <= pos + len {
                         return inside;
                     }
@@ -285,7 +287,7 @@ impl Paragraph {
             return;
         }
         let (props, rpr_raw) = self.run_format_at(at);
-        let i = self.boundary(at);
+        let i = self.boundary_for_new(at);
         let close = Arc::from(format!("</{w}:ins>").into_bytes());
         self.children.splice(
             i..i,
@@ -374,11 +376,8 @@ impl Paragraph {
                     if let Some(r) = &rpr_raw {
                         raw.extend_from_slice(r);
                     }
-                    raw.extend_from_slice(
-                        format!("<{w}:delText xml:space=\"preserve\">").as_bytes(),
-                    );
-                    escape_text(&src, &mut raw);
-                    raw.extend_from_slice(format!("</{w}:delText></{w}:r>").as_bytes());
+                    write_run_text(&src, w, "delText", &mut raw);
+                    raw.extend_from_slice(format!("</{w}:r>").as_bytes());
                     out.push(Child::Marker {
                         raw: open_tag(),
                         kind: MarkerKind::Open,

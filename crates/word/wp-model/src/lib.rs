@@ -685,6 +685,9 @@ pub struct Document {
     pub xml_suffix: Vec<u8>,
     /// The prefix bound to the WordprocessingML namespace (almost always `w`).
     pub w_prefix: String,
+    /// Set when the root element doesn't declare `w_prefix`: where the declaration goes, counted
+    /// from the end of `xml_prefix`, and its namespace. Written only once something is edited.
+    pub declare_w: Option<(usize, String)>,
     /// Image relationship id -> part name, from `document.xml.rels`.
     pub image_parts: HashMap<String, String>,
     /// External hyperlink relationship id -> target URL.
@@ -717,7 +720,15 @@ impl Document {
         let mut out = Vec::with_capacity(
             self.xml_prefix.len() + self.xml_suffix.len() + self.body.len() * 256,
         );
-        out.extend_from_slice(&self.xml_prefix);
+        match &self.declare_w {
+            Some((from_end, ns)) if self.is_modified() => {
+                let (a, b) = self.xml_prefix.split_at(self.xml_prefix.len() - from_end);
+                out.extend_from_slice(a);
+                out.extend_from_slice(format!(" xmlns:{}=\"{ns}\"", self.w_prefix).as_bytes());
+                out.extend_from_slice(b);
+            }
+            _ => out.extend_from_slice(&self.xml_prefix),
+        }
         for b in &self.body {
             xml::write_block(b, &self.w_prefix, &mut out);
         }

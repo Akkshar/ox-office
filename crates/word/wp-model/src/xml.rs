@@ -1,5 +1,6 @@
 //! Serialisation of blocks back to WordprocessingML.
 
+use crate::edit::end_tag_for;
 use crate::{Block, Child, Paragraph, Table};
 
 /// Escapes text content for XML (`&`, `<`, `>`).
@@ -69,11 +70,11 @@ pub(crate) fn write_table(t: &Table, w: &str, out: &mut Vec<u8>) {
             if !matches!(cell.blocks.last(), Some(Block::Para(_))) {
                 out.extend_from_slice(format!("<{w}:p/>").as_bytes());
             }
-            out.extend_from_slice(format!("</{w}:tc>").as_bytes());
+            out.extend(end_tag_for(&cell.open_tag));
         }
-        out.extend_from_slice(format!("</{w}:tr>").as_bytes());
+        out.extend(end_tag_for(&row.open_tag));
     }
-    out.extend_from_slice(format!("</{w}:tbl>").as_bytes());
+    out.extend(end_tag_for(&t.open_tag));
 }
 
 fn write_paragraph(p: &Paragraph, w: &str, out: &mut Vec<u8>) {
@@ -101,7 +102,7 @@ fn write_paragraph(p: &Paragraph, w: &str, out: &mut Vec<u8>) {
                     if let Some(rpr) = rpr_raw {
                         out.extend_from_slice(rpr);
                     }
-                    write_run_text(&p.text[at..at + len], w, out);
+                    write_run_text(&p.text[at..at + len], w, "t", out);
                     out.extend_from_slice(format!("</{w}:r>").as_bytes());
                 }
             }
@@ -109,17 +110,17 @@ fn write_paragraph(p: &Paragraph, w: &str, out: &mut Vec<u8>) {
         }
         at += len;
     }
-    out.extend_from_slice(format!("</{w}:p>").as_bytes());
+    out.extend(end_tag_for(open));
 }
 
-/// Writes run content: text in `w:t`, control characters as their elements.
-fn write_run_text(text: &str, w: &str, out: &mut Vec<u8>) {
+/// Writes run content: text in `w:t` or `w:delText`, control characters as their elements.
+pub(crate) fn write_run_text(text: &str, w: &str, element: &str, out: &mut Vec<u8>) {
     let mut start = 0;
     let flush = |s: &str, out: &mut Vec<u8>| {
         if !s.is_empty() {
-            out.extend_from_slice(format!("<{w}:t xml:space=\"preserve\">").as_bytes());
+            out.extend_from_slice(format!("<{w}:{element} xml:space=\"preserve\">").as_bytes());
             escape_text(s, out);
-            out.extend_from_slice(format!("</{w}:t>").as_bytes());
+            out.extend_from_slice(format!("</{w}:{element}>").as_bytes());
         }
     };
     for (i, ch) in text.char_indices() {

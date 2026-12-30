@@ -32,9 +32,14 @@ pub enum Error {
     },
     #[error("missing part {0}")]
     MissingPart(String),
+    #[error("part {0} is too large")]
+    PartTooLarge(String),
     #[error("package has no main document relationship")]
     NoMainDocument,
 }
+
+/// Largest part that is read, after inflating.
+const MAX_PART: u64 = 512 << 20;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -79,7 +84,24 @@ impl Package {
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
-        let archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+        let len = bytes.len() as u64;
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+        // Saving copies every entry, so one that can't be copied must stop the opening.
+        for i in 0..archive.len() {
+            let file = archive.by_index_raw(i)?;
+            file.name()?;
+            if file.encrypted() {
+                return Err(zip::result::ZipError::UnsupportedArchive("an encrypted entry").into());
+            }
+            let end = file
+                .data_start()
+                .and_then(|s| s.checked_add(file.compressed_size()));
+            if end.is_none_or(|end| end > len) {
+                return Err(
+                    zip::result::ZipError::InvalidArchive("entry is cut off".into()).into(),
+                );
+            }
+        }
         let entries = (0..archive.len())
             .filter_map(|i| {
                 let name = archive.name_for_index(i)?.ok()?;
@@ -113,7 +135,11 @@ impl Package {
             .get(&part.to_ascii_lowercase())
             .ok_or_else(|| Error::MissingPart(part.to_owned()))?;
         let mut file = self.archive.by_index(index)?;
-        let mut buf = Vec::with_capacity(file.size() as usize);
+        if file.size() > MAX_PART {
+            return Err(Error::PartTooLarge(part.to_owned()));
+        }
+        // The size is only a claim, so reserve little and let the data prove it.
+        let mut buf = Vec::with_capacity(file.size().min(1 << 20) as usize);
         file.read_to_end(&mut buf)?;
         Ok(buf)
     }
@@ -175,7 +201,10 @@ impl Package {
         }
         for (part, data) in replacements {
             let name = part.trim_start_matches('/');
-            if !written.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            if !written
+                .iter()
+                .any(|n| n.trim_start_matches('/').eq_ignore_ascii_case(name))
+            {
                 w.start_file(name, deflated)?;
                 w.write_all(data)?;
             }
@@ -307,11 +336,24 @@ fn for_each_element(
         part: part.to_owned(),
         source: e,
     };
+    // Elements that are still open, and whether there was any.
+    let (mut open, mut any) = (0usize, false);
     loop {
-        match reader.read_event().map_err(err)? {
+        let event = reader.read_event().map_err(err)?;
+        match &event {
+            Event::Start(_) => open += 1,
+            Event::End(_) => open = open.saturating_sub(1),
+            _ => {}
+        }
+        match event {
             Event::Start(e) | Event::Empty(e) => {
+                any = true;
                 let attrs: Vec<Attribute<'_>> = e.attributes().filter_map(|a| a.ok()).collect();
                 f(e.local_name().into_inner(), &attrs);
+            }
+            Event::Eof if open > 0 || !any => {
+                let missing = quick_xml::errors::IllFormedError::MissingEndTag(part.to_owned());
+                return Err(err(missing.into()));
             }
             Event::Eof => return Ok(()),
             _ => {}

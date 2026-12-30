@@ -339,7 +339,7 @@ fn merge_el(w: &str, name: &str, existing: Option<&[u8]>, set: &[(&str, String)]
     }
     let mut s = format!("<{w}:{name}");
     for (k, v) in attrs {
-        s.push_str(&format!(" {k}=\"{v}\""));
+        s.push_str(&format!(" {k}=\"{}\"", v.replace('"', "&quot;")));
     }
     s.push_str("/>");
     s.into_bytes()
@@ -643,7 +643,7 @@ impl Paragraph {
         if text.is_empty() {
             return;
         }
-        let i = self.boundary(at);
+        let i = self.boundary_for_new(at);
         self.children.insert(
             i,
             Child::Run {
@@ -659,7 +659,7 @@ impl Paragraph {
 
     /// Inserts an inline object (e.g. a picture run) at `at`.
     pub fn insert_object(&mut self, at: usize, raw: Raw, kind: ObjectKind) {
-        let i = self.boundary(at);
+        let i = self.boundary_for_new(at);
         if !matches!(kind, ObjectKind::Hidden) {
             self.text.insert(at, OBJECT);
         }

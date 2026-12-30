@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use quick_xml::events::{BytesStart, Event};
+use quick_xml::events::{BytesStart, Event, attributes::Attribute};
 use quick_xml::{Reader, XmlVersion};
 
 use crate::{Error, Result};
@@ -97,6 +97,9 @@ impl Node {
     }
 }
 
+/// Deepest nesting accepted. The tree is walked and dropped recursively.
+const MAX_DEPTH: usize = 256;
+
 /// Parses the first element of `src` (and everything inside it) into a tree.
 pub fn parse(src: &[u8], scope: &NsMap) -> Result<Node> {
     let mut reader = Reader::from_reader(src);
@@ -107,12 +110,15 @@ pub fn parse(src: &[u8], scope: &NsMap) -> Result<Node> {
         let event = reader.read_event().map_err(Error::Xml)?;
         let pos = reader.buffer_position() as usize;
         match event {
+            Event::Start(_) if stack.len() == MAX_DEPTH => {
+                return Err(Error::Malformed("elements nested too deeply"));
+            }
             Event::Start(e) => {
-                let (node, inner) = open(&e, &scope, start, pos);
+                let (node, inner) = open(&e, &scope, start, pos)?;
                 stack.push((node, std::mem::replace(&mut scope, inner)));
             }
             Event::Empty(e) => {
-                let (mut node, _) = open(&e, &scope, start, pos);
+                let (mut node, _) = open(&e, &scope, start, pos)?;
                 node.end = pos;
                 match stack.last_mut() {
                     Some((parent, _)) => parent.children.push(node),
@@ -161,10 +167,37 @@ pub fn parse(src: &[u8], scope: &NsMap) -> Result<Node> {
     }
 }
 
-fn open(e: &BytesStart<'_>, scope: &NsMap, start: usize, tag_end: usize) -> (Node, NsMap) {
+/// The attributes of a start tag, or an error if the tag's name or an attribute is damaged.
+pub fn attributes<'a>(e: &'a BytesStart<'_>) -> Result<Vec<Attribute<'a>>> {
+    if !is_name(e.name().into_inner()) {
+        return Err(Error::Malformed("damaged element name"));
+    }
+    e.attributes()
+        .map(|a| match a {
+            Ok(a) if is_name(a.key.into_inner()) => Ok(a),
+            Ok(_) => Err(Error::Malformed("damaged attribute name")),
+            Err(e) => Err(Error::Xml(e.into())),
+        })
+        .collect()
+}
+
+/// `local` or `prefix:local`. Any letter outside ASCII passes, so this never refuses a sound name.
+fn is_name(name: &str) -> bool {
+    let sound = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '.'))
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_') || !c.is_ascii())
+    };
+    let (prefix, local) = name.split_once(':').unwrap_or(("x", name));
+    sound(prefix) && sound(local)
+}
+
+fn open(e: &BytesStart<'_>, scope: &NsMap, start: usize, tag_end: usize) -> Result<(Node, NsMap)> {
     let mut inner = scope.clone();
     let mut attrs = Vec::new();
-    for a in e.attributes().flatten() {
+    for a in attributes(e)? {
         let key = a.key.into_inner();
         let value = a
             .normalized_value(XmlVersion::Implicit1_0)
@@ -192,7 +225,7 @@ fn open(e: &BytesStart<'_>, scope: &NsMap, start: usize, tag_end: usize) -> (Nod
         end: tag_end,
         tag_end,
     };
-    (node, inner)
+    Ok((node, inner))
 }
 
 #[cfg(test)]

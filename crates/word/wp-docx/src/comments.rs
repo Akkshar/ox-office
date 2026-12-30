@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use wp_model::{Block, Comment, Document, comment_mark, escape_attr, escape_text};
 
 use crate::DocxFile;
-use crate::edits::{CT_COMMENTS, REL_BASE, dir_of, insert_before_last, wrap};
+use crate::edits::{CT_COMMENTS, REL_BASE, declare, dir_of, insert_before_last, wrap};
 
 /// Ids of comments anchored in the body.
 pub fn anchored_comments(doc: &Document) -> HashSet<i64> {
@@ -117,7 +117,7 @@ impl DocxFile {
             .doc
             .comments
             .iter()
-            .map(|c| c.id + 1)
+            .filter_map(|c| c.id.checked_add(1))
             .max()
             .unwrap_or(0)
             .max(0);
@@ -204,6 +204,7 @@ impl DocxFile {
                         .to_owned()
                 });
                 xml.replace_range(at.., &format!(">{new_xml}</{name}>"));
+                declare(&mut xml, "comments");
             } else {
                 insert_before_last(&mut xml, ":comments>", &new_xml);
             }

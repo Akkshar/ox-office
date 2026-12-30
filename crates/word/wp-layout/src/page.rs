@@ -516,7 +516,7 @@ impl Pager<'_> {
                     }
                 }
             }
-            for l in li..li + k {
+            for (l, line) in lay.lines.iter().enumerate().skip(li).take(k) {
                 let at = self.push(PageItem::Line {
                     block,
                     nested: nested.clone(),
@@ -529,7 +529,7 @@ impl Pager<'_> {
                 }
                 let notes = self.line_notes(p, l);
                 self.add_notes(notes);
-                self.y += lay.lines[l].height;
+                self.y += line.height;
             }
             li += k;
             if page_break_line {

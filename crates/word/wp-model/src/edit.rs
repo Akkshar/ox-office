@@ -5,6 +5,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::revision::{RevKind, revision_of};
 use crate::{Child, MarkerKind, ObjectKind, Paragraph, Raw};
 
 impl Paragraph {
@@ -19,18 +20,28 @@ impl Paragraph {
         let mut pos = 0usize;
         let mut ends_here = None; // run with start < at <= end
         let mut starts_here = None; // run with start == at
-        let mut insert_index = self.children.len();
+        let mut open = Vec::new(); // containers around the child: is it a deletion?
+        let mut format = (self.mark_props.clone(), self.mark_rpr_raw.clone());
         for (i, c) in self.children.iter().enumerate() {
             let len = c.text_len() as usize;
-            if let Child::Run { .. } = c {
-                if pos < at && at <= pos + len {
+            if let Child::Marker { raw, kind } = c {
+                match kind {
+                    MarkerKind::Open => open.push(is_deletion(raw)),
+                    MarkerKind::Close => drop(open.pop()),
+                    MarkerKind::Empty => {}
+                }
+            }
+            if let Child::Run { props, rpr_raw, .. } = c {
+                if open.contains(&true) {
+                    // Never extended, or the new text would count as deleted.
+                    if pos <= at && at <= pos + len {
+                        format = (props.clone(), rpr_raw.clone());
+                    }
+                } else if pos < at && at <= pos + len {
                     ends_here = Some(i);
                 } else if pos == at && starts_here.is_none() {
                     starts_here = Some(i);
                 }
-            }
-            if pos >= at && len > 0 && insert_index == self.children.len() {
-                insert_index = i;
             }
             pos += len;
         }
@@ -43,14 +54,40 @@ impl Paragraph {
             None => {
                 let run = Child::Run {
                     len: add,
-                    props: self.mark_props.clone(),
-                    rpr_raw: self.mark_rpr_raw.clone(),
+                    props: format.0,
+                    rpr_raw: format.1,
                 };
-                self.children.insert(insert_index, run);
+                let i = self.boundary_for_new(at);
+                self.children.insert(i, run);
             }
         }
         self.text.insert_str(at, s);
         self.source = None;
+    }
+
+    /// Like `boundary`, but outside any deletion, which is split if need be.
+    pub(crate) fn boundary_for_new(&mut self, at: usize) -> usize {
+        let i = self.boundary(at);
+        let mut open = Vec::new();
+        for (n, c) in self.children[..i].iter().enumerate() {
+            if let Child::Marker { raw, kind } = c {
+                match kind {
+                    MarkerKind::Open => open.push((n, is_deletion(raw))),
+                    MarkerKind::Close => drop(open.pop()),
+                    MarkerKind::Empty => {}
+                }
+            }
+        }
+        let Some(&(first, _)) = open.iter().find(|(_, deletion)| *deletion) else {
+            return i;
+        };
+        if self.children[first..i].iter().all(|c| c.text_len() == 0) {
+            return first;
+        }
+        let (close, reopen) = balance_markers(&self.children[first..i]);
+        let new = i + close.len();
+        self.children.splice(i..i, close.into_iter().chain(reopen));
+        new
     }
 
     /// Deletes the byte range. Objects inside the range are removed; markers are kept.
@@ -106,6 +143,8 @@ impl Paragraph {
         let mut left = Vec::new();
         let mut right = Vec::new();
         let mut pos = 0usize;
+        // Containers that opened at the split point and went right. Their end goes there too.
+        let mut opened_right = 0;
         for c in std::mem::take(&mut self.children) {
             let len = c.text_len() as usize;
             let (s, e) = (pos, pos + len);
@@ -114,6 +153,7 @@ impl Paragraph {
                 // Zero-width at the split point: closers stay left, everything else goes right.
                 let goes_left = s < at
                     || (s == at
+                        && opened_right == 0
                         && matches!(
                             c,
                             Child::Marker {
@@ -124,6 +164,13 @@ impl Paragraph {
                 if goes_left {
                     left.push(c)
                 } else {
+                    if let Child::Marker { kind, .. } = &c {
+                        match kind {
+                            MarkerKind::Open => opened_right += 1,
+                            MarkerKind::Close => opened_right -= 1,
+                            MarkerKind::Empty => {}
+                        }
+                    }
                     right.push(c)
                 }
             } else if e <= at {
@@ -221,8 +268,12 @@ pub fn balance_markers(children: &[Child]) -> (Vec<Child>, Vec<Child>) {
     (close, reopen)
 }
 
+fn is_deletion(open_tag: &[u8]) -> bool {
+    matches!(revision_of(open_tag), Some((RevKind::Deleted, _)))
+}
+
 /// `<w:hyperlink r:id="x">` -> `</w:hyperlink>`.
-fn end_tag_for(start: &[u8]) -> Vec<u8> {
+pub(crate) fn end_tag_for(start: &[u8]) -> Vec<u8> {
     let name: Vec<u8> = start
         .iter()
         .skip(1)
@@ -235,35 +286,10 @@ fn end_tag_for(start: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Removes the first `<w:name …>…</w:name>` (or `<w:name …/>`) element from a fragment.
+/// Removes the child `name` from a `w:pPr`. It may hold another element of the same name.
 fn strip_element(raw: &[u8], w: &str, name: &str) -> Raw {
-    let open = format!("<{w}:{name}");
-    let close = format!("</{w}:{name}>");
-    let find = |hay: &[u8], needle: &[u8], from: usize| {
-        hay.get(from..)?
-            .windows(needle.len())
-            .position(|win| win == needle)
-            .map(|i| i + from)
-    };
-    let mut from = 0;
-    while let Some(start) = find(raw, open.as_bytes(), from) {
-        // Make sure we matched the whole name (`<w:sectPr` not `<w:sectPrChange`).
-        let next = raw.get(start + open.len()).copied().unwrap_or(b'>');
-        if !(next.is_ascii_whitespace() || next == b'>' || next == b'/') {
-            from = start + 1;
-            continue;
-        }
-        let tag_end = find(raw, b">", start).unwrap_or(raw.len() - 1);
-        let end = if raw[tag_end - 1] == b'/' {
-            tag_end + 1
-        } else {
-            find(raw, close.as_bytes(), tag_end).map_or(raw.len(), |i| i + close.len())
-        };
-        let mut out = raw[..start].to_vec();
-        out.extend_from_slice(&raw[end..]);
-        return Arc::from(out);
-    }
-    Arc::from(raw)
+    crate::format::patch_child(Some(raw), w, "pPr", &[], name, None)
+        .unwrap_or_else(|| Arc::from(format!("<{w}:pPr/>").into_bytes()))
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ use wp_model::{
     TableProps, TableWidth, VMerge,
 };
 
-use crate::props::{hex_color, parse_ppr, parse_rpr, parse_sect, twips};
+use crate::props::{hex_color, number, parse_ppr, parse_rpr, parse_sect, twips};
 use crate::tree::{self, Node, Ns, NsMap, ns_of};
 use crate::{Error, Result};
 
@@ -19,13 +19,16 @@ pub struct Body {
     pub prefix: Vec<u8>,
     pub suffix: Vec<u8>,
     pub w_prefix: String,
+    pub declare_w: Option<(usize, String)>,
     pub final_section: SectionProps,
 }
 
 pub fn parse_document(xml: &[u8]) -> Result<Body> {
     let mut reader = Reader::from_reader(xml);
     let mut scope = NsMap::new();
-    let mut w_prefix = "w".to_owned();
+    let mut w_prefix = String::new();
+    let mut w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main".to_owned();
+    let mut root_end = 0;
     let mut depth = 0usize;
     let mut prefix_end = None;
     let mut blocks = Vec::new();
@@ -39,7 +42,7 @@ pub fn parse_document(xml: &[u8]) -> Result<Body> {
         match event {
             Event::Start(e) if depth == 0 => {
                 // The root element declares the namespaces fragments rely on.
-                for a in e.attributes().flatten() {
+                for a in tree::attributes(&e)? {
                     let key = a.key.into_inner();
                     let value = a.value.to_string();
                     if let Some(p) = key.strip_prefix("xmlns:") {
@@ -49,12 +52,17 @@ pub fn parse_document(xml: &[u8]) -> Result<Body> {
                         }
                         scope.insert(p.to_owned(), ns);
                     } else if key == "xmlns" {
+                        if ns_of(&value) == Ns::W {
+                            w_ns = value.clone();
+                        }
                         scope.insert(String::new(), ns_of(&value));
                     }
                 }
+                root_end = pos;
                 depth = 1;
             }
             Event::Start(e) if depth == 1 => {
+                tree::attributes(&e)?;
                 if e.local_name().into_inner() == "body" {
                     prefix_end = Some(pos);
                     depth = 2;
@@ -88,11 +96,19 @@ pub fn parse_document(xml: &[u8]) -> Result<Body> {
         }
     }
     let prefix_end = prefix_end.ok_or(Error::Malformed("document.xml has no w:body"))?;
+    // Edits write tags with a prefix. If the root declares none, take a free one and declare it.
+    let mut declare_w = None;
+    if w_prefix.is_empty() {
+        let mut names = std::iter::once("w".to_owned()).chain((0..).map(|i| format!("w{i}")));
+        w_prefix = names.find(|n| !scope.contains_key(n)).unwrap();
+        declare_w = Some((prefix_end - root_end + 1, w_ns));
+    }
     Ok(Body {
         blocks,
         prefix: xml[..prefix_end].to_vec(),
         suffix: xml[suffix_start..].to_vec(),
         w_prefix,
+        declare_w,
         final_section,
     })
 }
@@ -167,7 +183,7 @@ pub fn paragraph_from_node(n: &Node, src: &[u8]) -> Paragraph {
         src,
         &mut text,
         &mut children,
-        &mut Vec::new(),
+        false,
     );
     p.text = text;
     p.children = children;
@@ -175,24 +191,64 @@ pub fn paragraph_from_node(n: &Node, src: &[u8]) -> Paragraph {
     p
 }
 
-/// A field being read: its instruction so far, and whether its result has started.
-struct Field {
-    instr: String,
-    result: bool,
-    /// The result run has been turned into a [`ObjectKind::PageField`].
-    emitted: bool,
+/// `Some(total)` for PAGE / NUMPAGES fields.
+fn page_kind(instr: &str) -> Option<bool> {
+    let word = instr.split_whitespace().next()?.to_ascii_uppercase();
+    match word.as_str() {
+        "PAGE" => Some(false),
+        "NUMPAGES" | "SECTIONPAGES" => Some(true),
+        _ => None,
+    }
 }
 
-impl Field {
-    /// `Some(total)` for PAGE / NUMPAGES fields.
-    fn page_kind(&self) -> Option<bool> {
-        let word = self.instr.split_whitespace().next()?.to_ascii_uppercase();
-        match word.as_str() {
-            "PAGE" => Some(false),
-            "NUMPAGES" | "SECTIONPAGES" => Some(true),
-            _ => None,
+/// The PAGE / NUMPAGES field at the start of `nodes`, and how many of them it takes up. It is one
+/// object, so nothing can be typed into it, and nothing is left of it when it is deleted. `None`
+/// if it holds more than runs with its code and result: then the result is ordinary text.
+fn page_field(nodes: &[&Node]) -> Option<(usize, ObjectKind)> {
+    let simple = nodes[0].is(Ns::W, "fldSimple");
+    let mut instr = nodes[0].attr("instr").unwrap_or("").to_owned();
+    let (mut begun, mut result) = (simple, simple);
+    let mut shown: Option<(String, _)> = None;
+    let inner: Vec<&Node> = if simple {
+        nodes[0].children.iter().collect()
+    } else {
+        Vec::new()
+    };
+    let mut used = None;
+    for (n, r) in (if simple { &inner[..] } else { nodes }).iter().enumerate() {
+        if used.is_some() {
+            break;
+        }
+        if !r.is(Ns::W, "r") || n > 0 && !begun {
+            return None;
+        }
+        for c in &r.children {
+            match (c.ns, c.local.as_str(), c.attr("fldCharType")) {
+                _ if used.is_some() => return None,
+                (Ns::W, "rPr" | "lastRenderedPageBreak", _) => {}
+                (Ns::W, "fldChar", Some("begin")) if !begun => begun = true,
+                (Ns::W, "fldChar", Some("separate")) if begun && !result => result = true,
+                (Ns::W, "fldChar", Some("end")) if begun && !simple => used = Some(n + 1),
+                (Ns::W, "instrText", _) if begun && !result => instr.push_str(&c.text),
+                (Ns::W, "t", _) if result => {
+                    let props = || Arc::new(r.w("rPr").map(parse_rpr).unwrap_or_default());
+                    shown.get_or_insert_with(|| (String::new(), props())).0 +=
+                        &c.text.replace(['\n', '\r'], " ");
+                }
+                _ => return None,
+            }
         }
     }
+    let used = if simple { 1 } else { used? };
+    let total = page_kind(&instr)?;
+    let kind = shown.map_or(ObjectKind::Hidden, |(cached, props)| {
+        ObjectKind::PageField {
+            total,
+            cached,
+            props,
+        }
+    });
+    Some((used, kind))
 }
 
 fn walk<'a>(
@@ -200,23 +256,35 @@ fn walk<'a>(
     src: &[u8],
     text: &mut String,
     out: &mut Vec<Child>,
-    fields: &mut Vec<Field>,
+    in_del: bool,
 ) {
-    for c in nodes {
-        if c.is(Ns::W, "r") {
-            run_from_node(c, src, text, out, fields);
+    let nodes: Vec<&Node> = nodes.collect();
+    let mut skip = 0;
+    for (n, c) in nodes.iter().enumerate() {
+        if skip > 0 {
+            skip -= 1;
+        } else if !in_del && let Some((used, kind)) = page_field(&nodes[n..]) {
+            skip = used - 1;
+            if !matches!(kind, ObjectKind::Hidden) {
+                text.push(OBJECT);
+            }
+            let all: Vec<u8> = nodes[n..n + used]
+                .iter()
+                .flat_map(|r| r.raw(src))
+                .copied()
+                .collect();
+            out.push(Child::Object {
+                raw: raw(&all),
+                kind,
+            });
+        } else if c.is(Ns::W, "r") {
+            run_from_node(c, src, text, out, in_del);
         } else if c.is(Ns::W, "fldSimple") && c.tag_end != c.end {
             out.push(Child::Marker {
                 raw: raw(&src[c.start..c.tag_end]),
                 kind: MarkerKind::Open,
             });
-            fields.push(Field {
-                instr: c.attr("instr").unwrap_or("").to_owned(),
-                result: true,
-                emitted: false,
-            });
-            walk(c.children.iter(), src, text, out, fields);
-            fields.pop();
+            walk(c.children.iter(), src, text, out, in_del);
             out.push(Child::Marker {
                 raw: raw(&end_tag(&src[c.start..c.tag_end])),
                 kind: MarkerKind::Close,
@@ -234,7 +302,8 @@ fn walk<'a>(
                 raw: raw(open),
                 kind: MarkerKind::Open,
             });
-            walk(c.children.iter(), src, text, out, fields);
+            let in_del = in_del || c.local == "del";
+            walk(c.children.iter(), src, text, out, in_del);
             out.push(Child::Marker {
                 raw: raw(&end_tag(open)),
                 kind: MarkerKind::Close,
@@ -290,16 +359,12 @@ fn symbol_char(code: &str) -> char {
             _ => '\u{2022}',
         };
     }
-    char::from_u32(v).unwrap_or('\u{2022}')
+    char::from_u32(v)
+        .filter(|c| !c.is_control() && !matches!(c, '\u{fffe}' | '\u{ffff}'))
+        .unwrap_or('\u{2022}')
 }
 
-fn run_from_node(
-    r: &Node,
-    src: &[u8],
-    text: &mut String,
-    out: &mut Vec<Child>,
-    fields: &mut Vec<Field>,
-) {
+fn run_from_node(r: &Node, src: &[u8], text: &mut String, out: &mut Vec<Child>, in_del: bool) {
     let mut s = String::new();
     let mut object: Option<ObjectKind> = None;
     let mut hidden = false;
@@ -308,31 +373,6 @@ fn run_from_node(
     for c in &r.children {
         match (c.ns, c.local.as_str()) {
             (Ns::W, "rPr" | "lastRenderedPageBreak") => {}
-            (Ns::W, "fldChar") => {
-                hidden = true;
-                match c.attr("fldCharType") {
-                    Some("begin") => fields.push(Field {
-                        instr: String::new(),
-                        result: false,
-                        emitted: false,
-                    }),
-                    Some("separate") => {
-                        if let Some(f) = fields.last_mut() {
-                            f.result = true;
-                        }
-                    }
-                    Some("end") => {
-                        fields.pop();
-                    }
-                    _ => {}
-                }
-            }
-            (Ns::W, "instrText") => {
-                hidden = true;
-                if let Some(f) = fields.last_mut() {
-                    f.instr.push_str(&c.text);
-                }
-            }
             (Ns::W, local @ ("footnoteReference" | "endnoteReference")) => {
                 let custom = c
                     .attr("customMarkFollows")
@@ -353,10 +393,11 @@ fn run_from_node(
                     props: props(),
                 });
             }
-            (Ns::W, "t") => s.push_str(&c.text),
+            // A line end in the XML is a space. Kept as it is, an edit would make it a line break.
+            (Ns::W, "t") => s.push_str(&c.text.replace("\r\n", " ").replace(['\n', '\r'], " ")),
             (Ns::W, "delText") => {
                 deleted = true;
-                s.push_str(&c.text);
+                s.push_str(&c.text.replace("\r\n", " ").replace(['\n', '\r'], " "));
             }
             (Ns::W, "tab" | "ptab") => s.push('\t'),
             (Ns::W, "br") => s.push(match c.attr("type") {
@@ -379,29 +420,13 @@ fn run_from_node(
             _ => hidden = true,
         }
     }
+    // Everything inside w:del is deleted. Breaks and tabs have no element of their own for it.
+    deleted |= in_del && !s.is_empty();
     if deleted && object.is_none() && !hidden {
         object = Some(ObjectKind::Deleted {
             text: std::mem::take(&mut s),
             props: props(),
             rpr_raw: r.w("rPr").map(|n| raw(n.raw(src))),
-        });
-    }
-    // The result of a PAGE / NUMPAGES field: the first result run stands for the number.
-    if object.is_none()
-        && !hidden
-        && let Some(f) = fields.last_mut()
-        && f.result
-        && let Some(total) = f.page_kind()
-    {
-        object = Some(if f.emitted {
-            ObjectKind::Hidden
-        } else {
-            f.emitted = true;
-            ObjectKind::PageField {
-                total,
-                cached: s.clone(),
-                props: props(),
-            }
         });
     }
     if let Some(kind) = object.or(hidden.then_some(ObjectKind::Hidden)) {
@@ -434,7 +459,8 @@ fn drawing_kind(d: &Node) -> ObjectKind {
     let dim = |k: &str| {
         ext.and_then(|e| e.attr(k))
             .and_then(|v| v.parse::<f32>().ok())
-            .map_or(0.0, |v| v / EMU_PER_PT)
+            .filter(|v| v.is_finite())
+            .map_or(0.0, |v| (v / EMU_PER_PT).clamp(0.0, 50_000.0))
     };
     let (width_pt, height_pt) = (dim("cx"), dim("cy"));
     match inline.find(Ns::A, "blip").and_then(|b| b.attr("embed")) {
@@ -462,8 +488,8 @@ fn table_from_node(t: &Node, src: &[u8]) -> Table {
             match w.attr("type") {
                 Some("pct") => {
                     let pct = match v.strip_suffix('%') {
-                        Some(p) => p.parse::<f32>().unwrap_or(100.0) / 100.0,
-                        None => v.parse::<f32>().unwrap_or(5000.0) / 5000.0,
+                        Some(p) => number(p).unwrap_or(100.0) / 100.0,
+                        None => number(v).unwrap_or(5000.0) / 5000.0,
                     };
                     TableWidth::Percent(pct)
                 }
@@ -557,7 +583,7 @@ fn cell_from_node(tc: &Node, src: &[u8]) -> Cell {
             .and_then(|g| g.attr("val"))
             .and_then(|v| v.parse().ok())
             .unwrap_or(1)
-            .max(1),
+            .clamp(1, 1024),
         vmerge: match get("vMerge") {
             None => VMerge::None,
             Some(v) if v.attr("val") == Some("restart") => VMerge::Restart,

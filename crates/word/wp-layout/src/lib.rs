@@ -50,8 +50,14 @@ pub struct Engine {
     fields: Fields,
     /// Notes in reference order: (endnote, id).
     note_order: Vec<(bool, i64)>,
+    /// How many styles and lists the last full layout knew.
+    defined: (usize, usize),
     stories: Vec<StoryLay>,
     story_info: StoryInfo,
+}
+
+fn defined(doc: &Document) -> (usize, usize) {
+    (doc.styles.styles.len(), doc.numbering.instances.len())
 }
 
 /// A header, footer or note laid out on its own.
@@ -194,6 +200,7 @@ impl Engine {
             shapes: HashMap::new(),
             fields: Fields::default(),
             note_order: Vec::new(),
+            defined: (0, 0),
             stories: Vec::new(),
             story_info: StoryInfo::default(),
         }
@@ -219,6 +226,7 @@ impl Engine {
     /// Lays out the whole document.
     pub fn layout(&mut self, doc: &Document) {
         (self.note_order, self.fields.notes) = number_notes(doc);
+        self.defined = defined(doc);
         self.build_stories(doc);
         let sections = block_sections(doc);
         let mut labels = compute_labels(doc, &doc.body).into_iter();
@@ -235,7 +243,8 @@ impl Engine {
     pub fn splice(&mut self, doc: &Document, start: usize, old_len: usize, new_len: usize) {
         // Notes renumbered (one was deleted): numbers appear throughout, so redo everything.
         let (order, numbers) = number_notes(doc);
-        if numbers != self.fields.notes {
+        // A new style or list may be one that paragraphs elsewhere name already.
+        if numbers != self.fields.notes || defined(doc) != self.defined {
             self.layout(doc);
             return;
         }

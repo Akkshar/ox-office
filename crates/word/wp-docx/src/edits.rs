@@ -119,9 +119,19 @@ pub(crate) fn dir_of(part: &str) -> &str {
 }
 
 impl DocxFile {
+    /// An id that no relationship of the document has yet, also none that an earlier session added.
     fn next_id(&mut self, prefix: &str) -> String {
-        self.edits.counter += 1;
-        format!("{prefix}{}", self.edits.counter)
+        let taken = self
+            .package
+            .relationships(&self.main_part)
+            .unwrap_or_default();
+        loop {
+            self.edits.counter += 1;
+            let id = format!("{prefix}{}", self.edits.counter);
+            if !taken.iter().any(|r| r.id == id) {
+                return id;
+            }
+        }
     }
 
     /// Makes sure paragraph style `id` exists, adding a built-in definition if needed.
@@ -169,8 +179,8 @@ impl DocxFile {
             return NumRef { num_id, level: 0 };
         }
         let n = &self.doc.numbering;
-        let abstract_id = n.abstracts.keys().max().map_or(0, |m| m + 1).max(9000);
-        let num_id = n.instances.keys().max().map_or(1, |m| m + 1).max(9000);
+        let abstract_id = (9000..).find(|i| !n.abstracts.contains_key(i)).unwrap_or(0);
+        let num_id = (9000..).find(|i| !n.instances.contains_key(i)).unwrap_or(0);
         let abs = list_xml(abstract_id, bullet);
         let num = format!(
             "<w:num w:numId=\"{num_id}\"><w:abstractNumId w:val=\"{abstract_id}\"/></w:num>"
@@ -219,9 +229,14 @@ impl DocxFile {
             h_pt *= max_width_pt / w_pt;
             w_pt = max_width_pt;
         }
-        let n = self.edits.new_parts.len() + 1;
-        let name = format!("oximage{n}.{ext}");
-        let part = format!("{}media/{name}", dir_of(&self.main_part));
+        let dir = dir_of(&self.main_part);
+        let taken =
+            |p: &str| self.package.has_part(p) || self.edits.new_parts.iter().any(|(n, _)| n == p);
+        let name = (1..)
+            .map(|n| format!("oximage{n}.{ext}"))
+            .find(|name| !taken(&format!("{dir}media/{name}")))
+            .ok_or("too many pictures")?;
+        let part = format!("{dir}media/{name}");
         if self.package.content_types().of(&part).is_none()
             && !self.edits.content_defaults.iter().any(|(e, _)| *e == ext)
         {
@@ -440,17 +455,63 @@ impl DocxFile {
     }
 }
 
-/// Inserts `text` before the closing tag that ends with `suffix` (e.g. `":styles>"` matches
-/// `</w:styles>`).
+/// Inserts `text` before the last closing tag with the name in `suffix`, whatever its prefix
+/// (e.g. `":styles>"` matches `</w:styles>` and `</styles >`), and declares the namespace that
+/// `text` uses if the root doesn't. An empty root (`<w:styles/>`) is opened up first.
 pub(crate) fn insert_before_last(xml: &mut String, suffix: &str, text: &str) {
-    let Some(end) = xml.rfind(suffix) else { return };
-    let start = if suffix.starts_with("</") {
-        Some(end)
-    } else {
-        xml[..end].rfind("</")
+    let local = suffix.trim_matches(['<', '/', ':', '>']);
+    let root = crate::parts::root_start(xml.as_bytes());
+    if let Some(end) = xml[root..].find("/>").map(|i| i + root)
+        && !xml[root..end].contains('>')
+        && let Some(name) = xml[root..end]
+            .trim_start_matches('<')
+            .split_whitespace()
+            .next()
+        && name.rsplit(':').next() == Some(local)
+    {
+        let opened = format!("></{name}>");
+        xml.replace_range(end..end + 2, &opened);
+    }
+    let is_it = |i: &usize| {
+        let name = xml[i + 2..].split('>').next().unwrap_or_default();
+        name.trim_end().rsplit(':').next() == Some(local)
     };
-    if let Some(start) = start {
-        xml.insert_str(start, text);
+    if let Some(at) = xml.rmatch_indices("</").map(|(i, _)| i).find(is_it) {
+        xml.insert_str(at, text);
+        declare(xml, local);
+    }
+}
+
+/// Our own elements have the prefix `w` in Word parts and none in package parts. Makes sure the
+/// root element, whose name is `part`, declares that.
+pub(crate) fn declare(xml: &mut String, part: &str) {
+    let (own_name, key, ns) = match part {
+        "Types" => (
+            part.to_owned(),
+            "xmlns",
+            "http://schemas.openxmlformats.org/package/2006/content-types",
+        ),
+        "Relationships" => (
+            part.to_owned(),
+            "xmlns",
+            "http://schemas.openxmlformats.org/package/2006/relationships",
+        ),
+        _ => (format!("w:{part}"), "xmlns:w", W_NS),
+    };
+    let root = crate::parts::root_start(xml.as_bytes());
+    let Some(name) = xml[root..].find([' ', '\t', '\r', '\n', '/', '>']) else {
+        return;
+    };
+    let at = root + name;
+    if xml[root..at].trim_start_matches('<') == own_name {
+        return; // Its prefix is ours, so it is declared.
+    }
+    let tag = xml[at..].split('>').next().unwrap_or_default();
+    if !tag
+        .split_whitespace()
+        .any(|a| a.split('=').next() == Some(key))
+    {
+        xml.insert_str(at, &format!(" {key}=\"{ns}\""));
     }
 }
 
