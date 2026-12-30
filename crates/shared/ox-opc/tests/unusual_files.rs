@@ -144,3 +144,13 @@ fn a_cut_off_entry_stops_the_opening() {
     };
     assert!(Package::from_bytes(zip(&[TYPES, cut])).is_err());
 }
+
+/// Saving dropped the mark of an encrypted entry, but not the encryption.
+#[test]
+fn an_encrypted_entry_stops_the_opening() {
+    let secret = Entry {
+        flags: 1,
+        ..entry("a.xml", b"0123456789ab<a/>")
+    };
+    assert!(Package::from_bytes(zip(&[TYPES, secret])).is_err());
+}

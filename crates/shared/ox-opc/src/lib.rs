@@ -90,6 +90,9 @@ impl Package {
         for i in 0..archive.len() {
             let file = archive.by_index_raw(i)?;
             file.name()?;
+            if file.encrypted() {
+                return Err(zip::result::ZipError::UnsupportedArchive("an encrypted entry").into());
+            }
             let end = file
                 .data_start()
                 .and_then(|s| s.checked_add(file.compressed_size()));
