@@ -27,6 +27,46 @@ function build(name, body) {
 }
 
 test.describe('unusual files', () => {
+  test('a document without a paragraph gets one with the first edit', async ({ app }) => {
+    const original = build('empty', '<w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>');
+    const xml = part(original, 'word/document.xml');
+    let s = (await app.cmd({ op: 'open', path: original })).state;
+    expect(s.paragraphs).toEqual([]);
+    expect(s.pages).toBe(1);
+
+    // Nothing to delete, and no reason to change the file.
+    s = (await app.key('Backspace')).state;
+    expect(s).toMatchObject({ paragraphs: [], dirty: false, can_undo: false });
+    const copy = path.join(out, 'empty-copy.docx');
+    await app.cmd({ op: 'save_as', path: copy });
+    expect(part(copy, 'word/document.xml')).toBe(xml);
+
+    await app.type('One\nTwo');
+    expect(await app.texts()).toEqual(['One', 'Two']);
+    const docx = path.join(out, 'empty-edited.docx');
+    await app.cmd({ op: 'save_as', path: docx });
+    s = (await app.cmd({ op: 'open', path: docx })).state;
+    expect(s.paragraphs.map((p) => p.text)).toEqual(['One', 'Two']);
+
+    // One undo leads back to the file as it was.
+    await app.cmd({ op: 'open', path: original });
+    await app.type('One');
+    s = (await app.key('z', { ctrl: true })).state;
+    expect(s).toMatchObject({ paragraphs: [], dirty: false, can_undo: false });
+
+    // The other commands work as well.
+    s = (await app.cmd({ op: 'insert_table', rows: 2, cols: 2 })).state;
+    expect(s.tables).toBe(1);
+    s = (await app.key('z', { ctrl: true })).state;
+    expect(s).toMatchObject({ paragraphs: [], tables: 0, dirty: false });
+    s = (await app.key('b', { ctrl: true })).state;
+    expect(s.dirty).toBe(false);
+    await app.key('k', { ctrl: true });
+    await app.promptText('example.com');
+    s = (await app.key('Enter')).state;
+    expect(s.links).toEqual([{ text: 'example.com', target: 'http://example.com' }]);
+  });
+
   test('a refused link leaves nothing in the file', async ({ app }) => {
     const original = build('refused-link', ['One', 'Two'].map((t) => `<w:p><w:r><w:t>${t}</w:t></w:r></w:p>`).join(''));
     await app.cmd({ op: 'open', path: original });

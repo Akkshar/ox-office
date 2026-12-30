@@ -9,7 +9,7 @@
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use wp_model::{Document, RunEdit};
+use wp_model::{Block, Document, Paragraph, RunEdit};
 
 mod comments;
 mod link;
@@ -164,6 +164,38 @@ impl Editor {
 
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
+    }
+
+    /// Whether the body holds nothing the caret could be in. The format allows that.
+    pub(crate) fn lacks_paragraph(doc: &Document) -> bool {
+        doc.body.iter().all(|b| matches!(b, Block::Raw(_)))
+    }
+
+    /// Runs an edit on a document that [lacks a paragraph](Self::lacks_paragraph): adds an empty
+    /// one at the end and puts the caret there. It belongs to the edit's undo step, so the
+    /// document stays as it was if nothing is edited, and gets back there with one undo.
+    pub(crate) fn with_paragraph(
+        &mut self,
+        doc: &mut Document,
+        edit: impl FnOnce(&mut Self, &mut Document) -> Option<Change>,
+    ) -> Option<Change> {
+        let sel = self.sel;
+        let tag = format!("<{}:p>", doc.w_prefix).into_bytes();
+        self.sel = Selection::caret(Pos::body(doc.body.len(), 0));
+        doc.body.push(Block::Para(Paragraph::empty(tag.into())));
+        let Some(change) = edit(self, doc) else {
+            doc.body.pop();
+            self.sel = sel;
+            return None;
+        };
+        if let Some(step) = self.undo.last_mut() {
+            step.before.clear();
+            step.sel_before = sel;
+        }
+        Some(Change {
+            old_len: 0,
+            ..change
+        })
     }
 
     /// Runs `f` over body blocks `range`, recording an undo step.

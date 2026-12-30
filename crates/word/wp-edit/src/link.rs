@@ -16,6 +16,9 @@ impl Editor {
     /// Whether [`Editor::set_link`] can add or change a link here. Ask before adding the link's
     /// style and target to the file.
     pub fn can_link(&self, doc: &Document, text: &str) -> bool {
+        if Self::lacks_paragraph(doc) {
+            return !text.is_empty();
+        }
         let tag = link_tag(&doc.w_prefix, None, Some("x"));
         self.linked(doc, Some(tag), text).is_some()
     }
@@ -30,6 +33,9 @@ impl Editor {
         open_tag: Option<Raw>,
         text: &str,
     ) -> Option<Change> {
+        if Self::lacks_paragraph(doc) {
+            return self.with_paragraph(doc, |e, doc| e.set_link(doc, open_tag, text));
+        }
         let (a, _) = self.sel.ordered();
         let (p, range) = self.linked(doc, open_tag, text)?;
         Some(
