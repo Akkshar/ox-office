@@ -134,10 +134,24 @@ impl Table {
         }
     }
 
+    /// One width for every column. A file may list fewer than its rows have cells, or none.
+    fn fill_grid(&mut self) {
+        let cols = self.rows.iter().map(|r| r.cells.len()).max().unwrap_or(0);
+        for col in self.grid.len()..cols {
+            let own = self.rows.iter().find_map(|r| r.cells.get(col)?.width_pt);
+            let width = own.or(self.grid.last().copied()).unwrap_or(72.0);
+            self.grid.push(width);
+        }
+    }
+
     /// Inserts a column at `at`, splitting the width of column `template` with it. Only for
     /// tables without merged cells.
     pub fn insert_col(&mut self, at: usize, template: usize, w: &str) -> bool {
-        if self.has_merges() || template >= self.grid.len() {
+        if self.has_merges() {
+            return false;
+        }
+        self.fill_grid();
+        if template >= self.grid.len() {
             return false;
         }
         let half = self.grid[template] / 2.0;
@@ -174,15 +188,22 @@ impl Table {
     }
 
     pub fn delete_col(&mut self, at: usize, w: &str) -> bool {
-        if self.has_merges() || at >= self.grid.len() || self.grid.len() == 1 {
+        if self.has_merges() {
+            return false;
+        }
+        self.fill_grid();
+        if at >= self.grid.len() || self.grid.len() == 1 {
             return false;
         }
         self.grid.remove(at);
-        for row in &mut self.rows {
+        // A row that has no other cell goes too: a row without cells isn't allowed.
+        self.rows.retain_mut(|row| {
             if at < row.cells.len() {
                 row.cells.remove(at);
+                return !row.cells.is_empty();
             }
-        }
+            true
+        });
         self.sync_widths(w);
         true
     }

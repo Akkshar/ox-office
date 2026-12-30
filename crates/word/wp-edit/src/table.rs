@@ -85,7 +85,8 @@ impl Editor {
         let Some(Block::Table(t)) = doc.body.get(at.block) else {
             return None;
         };
-        let (rows, cols) = (t.rows.len(), t.rows.get(c.row).map_or(0, |r| r.cells.len()));
+        let cols = t.rows.iter().map(|r| r.cells.len()).max().unwrap_or(0);
+        let rows = t.rows.len();
         if matches!(
             op,
             TableOp::ColumnLeft | TableOp::ColumnRight | TableOp::DeleteColumn
@@ -144,7 +145,9 @@ impl Editor {
                     }
                     TableOp::DeleteColumn => {
                         t.delete_col(c.col, &w);
-                        cell(c.row, c.col.min(t.grid.len() - 1))
+                        let row = c.row.min(t.rows.len().saturating_sub(1));
+                        let cells = t.rows.get(row).map_or(0, |r| r.cells.len());
+                        cell(row, c.col.min(cells.saturating_sub(1)))
                     }
                     TableOp::DeleteTable => unreachable!(),
                 };

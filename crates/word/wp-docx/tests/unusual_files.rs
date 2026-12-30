@@ -484,3 +484,30 @@ fn a_page_number_field_is_one_object() {
         assert_eq!(texts(&saved.doc.body), [""]);
     }
 }
+
+/// `w:tblGrid` may list too few widths or be missing, and rows may differ in length.
+#[test]
+fn columns_of_a_table_without_widths() {
+    use wp_edit::TableOp::{ColumnRight, DeleteColumn};
+    let cell = format!("<w:tc>{AB}</w:tc>");
+    let row = |cells: usize| format!("<w:tr>{}</w:tr>", cell.repeat(cells));
+    let one_width = r#"<w:tblGrid><w:gridCol w:w="900"/></w:tblGrid>"#;
+    for grid in ["", "<w:tblGrid/>", one_width] {
+        for (rows, after_insert, after_delete) in [
+            (row(2), vec![3], vec![1]),
+            (row(3) + &row(1), vec![4, 2], vec![2]),
+        ] {
+            let xml = document(&format!("<w:tbl><w:tblPr/>{grid}{rows}</w:tbl><w:p/>"));
+            for (op, expected) in [(ColumnRight, after_insert), (DeleteColumn, after_delete)] {
+                let saved = edited(&xml, &[], |e, f| {
+                    e.table_op(&mut f.doc, op).unwrap();
+                });
+                let Block::Table(t) = &saved.doc.body[0] else {
+                    panic!("the table is gone")
+                };
+                let cells: Vec<_> = t.rows.iter().map(|r| r.cells.len()).collect();
+                assert_eq!(cells, expected, "{op:?} with {grid:?}");
+            }
+        }
+    }
+}
