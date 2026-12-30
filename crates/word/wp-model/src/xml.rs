@@ -1,5 +1,6 @@
 //! Serialisation of blocks back to WordprocessingML.
 
+use crate::edit::end_tag_for;
 use crate::{Block, Child, Paragraph, Table};
 
 /// Escapes text content for XML (`&`, `<`, `>`).
@@ -69,11 +70,11 @@ pub(crate) fn write_table(t: &Table, w: &str, out: &mut Vec<u8>) {
             if !matches!(cell.blocks.last(), Some(Block::Para(_))) {
                 out.extend_from_slice(format!("<{w}:p/>").as_bytes());
             }
-            out.extend_from_slice(format!("</{w}:tc>").as_bytes());
+            out.extend(end_tag_for(&cell.open_tag));
         }
-        out.extend_from_slice(format!("</{w}:tr>").as_bytes());
+        out.extend(end_tag_for(&row.open_tag));
     }
-    out.extend_from_slice(format!("</{w}:tbl>").as_bytes());
+    out.extend(end_tag_for(&t.open_tag));
 }
 
 fn write_paragraph(p: &Paragraph, w: &str, out: &mut Vec<u8>) {
@@ -109,7 +110,7 @@ fn write_paragraph(p: &Paragraph, w: &str, out: &mut Vec<u8>) {
         }
         at += len;
     }
-    out.extend_from_slice(format!("</{w}:p>").as_bytes());
+    out.extend(end_tag_for(open));
 }
 
 /// Writes run content: text in `w:t`, control characters as their elements.

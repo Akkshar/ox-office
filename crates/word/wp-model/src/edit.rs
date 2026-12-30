@@ -222,7 +222,7 @@ pub fn balance_markers(children: &[Child]) -> (Vec<Child>, Vec<Child>) {
 }
 
 /// `<w:hyperlink r:id="x">` -> `</w:hyperlink>`.
-fn end_tag_for(start: &[u8]) -> Vec<u8> {
+pub(crate) fn end_tag_for(start: &[u8]) -> Vec<u8> {
     let name: Vec<u8> = start
         .iter()
         .skip(1)

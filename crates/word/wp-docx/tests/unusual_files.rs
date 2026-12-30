@@ -150,3 +150,15 @@ fn a_thousand_nested_elements_are_refused() {
     assert!(open(&document(&nested(50)), &[]).is_ok());
     assert!(open(&document(&nested(500)), &[]).is_err());
 }
+
+/// Two prefixes for one namespace: an end tag needs the one of its start tag.
+#[test]
+fn end_tags_keep_the_prefix_of_their_start_tag() {
+    let both = format!("{W} {}", W.replace("xmlns:w", "xmlns:v"));
+    let table = format!("<w:tbl><w:tr><w:tc>{AB}</w:tc></w:tr></w:tbl><w:p/>");
+    for body in [AB, &table] {
+        let xml = document(body).replacen(W, &both, 1);
+        let saved = edited(&xml, &[], insert("x"));
+        assert_eq!(texts(&saved.doc.body)[0], "xab");
+    }
+}
